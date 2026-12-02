@@ -1,4 +1,6 @@
 use std::ffi::c_void;
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 
@@ -142,9 +144,12 @@ mod win {
         }
     }
 
-    /// Download contents of a URL over HTTPS using dynamically loaded native WinHTTP,
-    /// then unload `winhttp.dll` so network/TLS pages do not stay resident in RAM.
-    pub fn http_get(url: &str) -> Result<Vec<u8>, String> {
+    /// Streams contents of a URL over HTTPS using dynamically loaded native WinHTTP,
+    /// then unloads `winhttp.dll` so network/TLS pages do not stay resident in RAM.
+    pub fn http_get_stream(
+        url: &str,
+        mut on_chunk: impl FnMut(Option<usize>, &[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
         let (host, port, path) = parse_https_url(url)?;
 
         unsafe {
@@ -247,21 +252,18 @@ mod win {
             let mut content_len: u32 = 0;
             let mut content_len_size = std::mem::size_of::<u32>() as u32;
             let mut len_index = 0u32;
-            let has_len = p_query_headers(
+            if p_query_headers(
                 h_request,
                 WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
                 null(),
                 &mut content_len as *mut u32 as *mut c_void,
                 &mut content_len_size,
                 &mut len_index,
-            ) != 0;
-            let initial_cap = if has_len {
-                (content_len as usize).min(64 * 1024 * 1024)
-            } else {
-                0
-            };
+            ) != 0
+            {
+                on_chunk(Some(content_len as usize), &[])?;
+            }
 
-            let mut response = Vec::with_capacity(initial_cap);
             let mut buffer = [0u8; 16384];
             let mut bytes_read: u32 = 0;
 
@@ -278,11 +280,25 @@ mod win {
                 if bytes_read == 0 {
                     break;
                 }
-                response.extend_from_slice(&buffer[..bytes_read as usize]);
+                on_chunk(None, &buffer[..bytes_read as usize])?;
             }
 
-            Ok(response)
+            Ok(())
         }
+    }
+
+    pub fn http_get(url: &str) -> Result<Vec<u8>, String> {
+        let mut response = Vec::new();
+        http_get_stream(url, |len_hint, chunk| {
+            if let Some(len) = len_hint {
+                response.reserve(len.min(64 * 1024 * 1024));
+            }
+            if !chunk.is_empty() {
+                response.extend_from_slice(chunk);
+            }
+            Ok(())
+        })?;
+        Ok(response)
     }
 
     pub fn shell_execute_open(exe_path: &Path) -> bool {
@@ -342,6 +358,13 @@ mod win {
     pub const MB_DEFBUTTON1: u32 = 0;
     pub const IDYES: i32 = 6;
 
+    pub fn http_get_stream(
+        _url: &str,
+        _on_chunk: impl FnMut(Option<usize>, &[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        Err("Auto-updater HTTP client is only supported on Windows".to_string())
+    }
+
     pub fn http_get(_url: &str) -> Result<Vec<u8>, String> {
         Err("Auto-updater HTTP client is only supported on Windows".to_string())
     }
@@ -355,7 +378,7 @@ mod win {
     }
 }
 
-pub use win::http_get;
+pub use win::{http_get, http_get_stream};
 
 fn parse_https_url(url: &str) -> Result<(&str, u16, &str), String> {
     let rest = url
@@ -474,10 +497,10 @@ pub fn extract_asset_url(json: &str, target_name: &str) -> Option<String> {
         let window_start = floor_char_boundary(json, abs_pos.saturating_sub(1500));
         let window_end = ceil_char_boundary(json, std::cmp::min(json.len(), abs_pos + 1500));
         let window = &json[window_start..window_end];
-        if let Some(url) = extract_json_string(window, "browser_download_url") {
-            if url.starts_with("https://") {
-                return Some(url);
-            }
+        if let Some(url) = extract_json_string(window, "browser_download_url")
+            && url.starts_with("https://")
+        {
+            return Some(url);
         }
         search_idx = abs_pos + needle.len();
     }
@@ -487,7 +510,7 @@ pub fn extract_asset_url(json: &str, target_name: &str) -> Option<String> {
 /// Parse release metadata from GitHub API response.
 pub fn parse_release_json(json: &str) -> Option<UpdateInfo> {
     let tag = extract_json_string(json, "tag_name")?;
-    let version = tag.trim_start_matches(|c| c == 'v' || c == 'V').to_string();
+    let version = tag.trim_start_matches(['v', 'V']).to_string();
     let download_url =
         extract_asset_url(json, "FineShot.exe").or_else(|| extract_asset_url(json, ".exe"))?;
 
@@ -500,7 +523,7 @@ pub fn parse_release_json(json: &str) -> Option<UpdateInfo> {
 
 /// Parse version string into `(major, minor, patch)` components.
 pub fn parse_version(tag: &str) -> Option<(u64, u64, u64)> {
-    let tag = tag.trim().trim_start_matches(|c| c == 'v' || c == 'V');
+    let tag = tag.trim().trim_start_matches(['v', 'V']);
     let mut parts = tag.split('.');
     let major = parts.next()?.parse().ok()?;
     let minor = parts.next().unwrap_or("0").parse().ok()?;
@@ -539,28 +562,72 @@ fn old_exe_path(current_exe: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// Download latest release binary, staging next to the running executable when writable
-/// (for an atomic same-volume swap) or falling back to the system temp directory.
+/// Stream latest release binary directly to disk (16 KB peak RAM), staging next to the running
+/// executable when writable (for an atomic same-volume swap) or falling back to temp storage.
 pub fn download_update(url: &str) -> Result<PathBuf, String> {
-    let bytes = http_get(url)?;
-    if bytes.len() < 50_000 || bytes.get(0..2) != Some(b"MZ") {
+    let (dest_path, file) = if let Ok(current_exe) = std::env::current_exe()
+        && let Some(dir) = current_exe.parent()
+    {
+        let staged = dir.join(".fineshot_update.tmp");
+        if let Ok(f) = File::create(&staged) {
+            (staged, f)
+        } else {
+            let temp_file = std::env::temp_dir().join("fineshot_update.exe");
+            let f = File::create(&temp_file)
+                .map_err(|e| format!("Failed to create temporary update file: {e}"))?;
+            (temp_file, f)
+        }
+    } else {
+        let temp_file = std::env::temp_dir().join("fineshot_update.exe");
+        let f = File::create(&temp_file)
+            .map_err(|e| format!("Failed to create temporary update file: {e}"))?;
+        (temp_file, f)
+    };
+
+    let mut writer = BufWriter::with_capacity(64 * 1024, file);
+    let mut magic = [0u8; 2];
+    let mut magic_len = 0usize;
+    let mut total_bytes = 0usize;
+
+    let stream_res = http_get_stream(url, |_, chunk| {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        let mut pos = 0usize;
+        while magic_len < 2 && pos < chunk.len() {
+            magic[magic_len] = chunk[pos];
+            magic_len += 1;
+            pos += 1;
+            if magic_len == 2 && magic != *b"MZ" {
+                return Err("Downloaded binary appears invalid or incomplete".to_string());
+            }
+        }
+        writer
+            .write_all(chunk)
+            .map_err(|e| format!("Failed writing update binary: {e}"))?;
+        total_bytes += chunk.len();
+        Ok(())
+    });
+
+    if let Err(err) = stream_res {
+        drop(writer);
+        let _ = std::fs::remove_file(&dest_path);
+        return Err(err);
+    }
+
+    if let Err(err) = writer.flush() {
+        drop(writer);
+        let _ = std::fs::remove_file(&dest_path);
+        return Err(format!("Failed flushing update binary: {err}"));
+    }
+    drop(writer);
+
+    if total_bytes < 50_000 || magic_len < 2 || magic != *b"MZ" {
+        let _ = std::fs::remove_file(&dest_path);
         return Err("Downloaded binary appears invalid or incomplete".to_string());
     }
 
-    if let Ok(current_exe) = std::env::current_exe() {
-        if let Some(dir) = current_exe.parent() {
-            let staged = dir.join(".fineshot_update.tmp");
-            if std::fs::write(&staged, &bytes).is_ok() {
-                return Ok(staged);
-            }
-        }
-    }
-
-    let temp_file = std::env::temp_dir().join("fineshot_update.exe");
-    std::fs::write(&temp_file, &bytes)
-        .map_err(|e| format!("Failed to write update binary to temporary storage: {e}"))?;
-
-    Ok(temp_file)
+    Ok(dest_path)
 }
 
 /// Replace a target executable path in-place with `new_binary_path`, backing up to `<exe>.old`.

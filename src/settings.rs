@@ -21,6 +21,7 @@ use crate::ui::{
 
 const LOGICAL_W: u32 = 504;
 const LOGICAL_H: u32 = 500;
+const VERSION_LABEL: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 
 pub enum SettingsAction {
     None,
@@ -125,7 +126,7 @@ impl SettingsWindow {
             mouse_logical: (0, 0),
             hover: None,
             current_cursor: CursorIcon::Default,
-            buttons: Vec::new(),
+            buttons: Vec::with_capacity(16),
             logical_pix: Pixmap::new(LOGICAL_W, LOGICAL_H).unwrap(),
             scaled_pix: None,
             ui_dirty: true,
@@ -284,28 +285,28 @@ impl SettingsWindow {
                     self.window.request_redraw();
                     return SettingsAction::None;
                 }
-                if let PhysicalKey::Code(key_code) = event.physical_key {
-                    if let Some(hk_code) = winit_keycode_to_hotkey_code(key_code) {
-                        let mut mods = Modifiers::empty();
-                        if self.modifiers.control_key() {
-                            mods |= Modifiers::CONTROL;
-                        }
-                        if self.modifiers.shift_key() {
-                            mods |= Modifiers::SHIFT;
-                        }
-                        if self.modifiers.alt_key() {
-                            mods |= Modifiers::ALT;
-                        }
-                        if self.modifiers.super_key() {
-                            mods |= Modifiers::META;
-                        }
-                        let hk = HotKey::new(
-                            if mods.is_empty() { None } else { Some(mods) },
-                            hk_code,
-                        );
-                        self.recording = false;
-                        return SettingsAction::ApplyHotkey(hk);
+                if let PhysicalKey::Code(key_code) = event.physical_key
+                    && let Some(hk_code) = winit_keycode_to_hotkey_code(key_code)
+                {
+                    let mut mods = Modifiers::empty();
+                    if self.modifiers.control_key() {
+                        mods |= Modifiers::CONTROL;
                     }
+                    if self.modifiers.shift_key() {
+                        mods |= Modifiers::SHIFT;
+                    }
+                    if self.modifiers.alt_key() {
+                        mods |= Modifiers::ALT;
+                    }
+                    if self.modifiers.super_key() {
+                        mods |= Modifiers::META;
+                    }
+                    let hk = HotKey::new(
+                        if mods.is_empty() { None } else { Some(mods) },
+                        hk_code,
+                    );
+                    self.recording = false;
+                    return SettingsAction::ApplyHotkey(hk);
                 }
                 SettingsAction::None
             }
@@ -405,11 +406,10 @@ fn paint_settings_ui(
 
     // Header
     draw_bitmap_text(pix, "FineShot Settings", MARGIN, 20, 2, [248, 250, 252, 255]);
-    let ver = format!("v{}", crate::updater::CURRENT_VERSION);
-    let ver_w = text_pixel_width(&ver, 1);
+    let ver_w = text_pixel_width(VERSION_LABEL, 1);
     draw_bitmap_text(
         pix,
-        &ver,
+        VERSION_LABEL,
         MARGIN + CARD_W - ver_w,
         24,
         1,

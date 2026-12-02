@@ -189,27 +189,32 @@ impl AppConfig {
 
 /// Formats a `HotKey` into a clean human-readable label (e.g. `Ctrl + Shift + S`).
 pub fn format_hotkey_label(hk: HotKey) -> String {
-    let mut parts = Vec::new();
+    let mut out = String::with_capacity(24);
+    let mut push_part = |part: &str| {
+        if !out.is_empty() {
+            out.push_str(" + ");
+        }
+        out.push_str(part);
+    };
     if hk.mods.contains(Modifiers::CONTROL) {
-        parts.push("Ctrl".to_string());
+        push_part("Ctrl");
     }
     if hk.mods.contains(Modifiers::SHIFT) {
-        parts.push("Shift".to_string());
+        push_part("Shift");
     }
     if hk.mods.contains(Modifiers::ALT) {
-        parts.push("Alt".to_string());
+        push_part("Alt");
     }
     if hk.mods.contains(Modifiers::META) {
-        parts.push("Win".to_string());
+        push_part("Win");
     }
     let raw_key = hk.key.to_string();
     let nice_key = raw_key
         .strip_prefix("Key")
         .or_else(|| raw_key.strip_prefix("Digit"))
-        .unwrap_or(&raw_key)
-        .to_string();
-    parts.push(nice_key);
-    parts.join(" + ")
+        .unwrap_or(&raw_key);
+    push_part(nice_key);
+    out
 }
 
 /// Converts a `winit` `KeyCode` into a `global_hotkey::hotkey::Code`,

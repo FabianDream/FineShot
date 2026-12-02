@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -12,9 +13,12 @@ use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Window, WindowId, WindowLevel};
 
 use crate::capture::{CapturedMonitor, VirtualCapture};
+use crate::config::SaveFormat;
+use crate::export::SavePayload;
 use crate::tools::{
     Annotation, AnnotationStack, BlurScratch, PALETTE, PixelRect, STROKE_WIDTHS, ToolKind,
-    apply_annotations_onto_with_scratch, composite_region, draw_pen_segment,
+    apply_annotations_onto_with_scratch, composite_region_into, composite_region_with_scratch,
+    draw_pen_segment,
 };
 use crate::ui::{
     blit_pixmap_clipped, draw_bitmap_text, draw_rounded_rect, fill_solid_rect, paint_rgba,
@@ -27,9 +31,23 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 pub enum OverlayAction {
     None,
     CopyAndClose,
-    SaveAsync(RgbaImage),
+    RequestSave,
     OpenSettings,
     CancelAndClose,
+}
+
+/// Export data extracted when closing the overlay for clipboard copy.
+pub enum ExportPayload {
+    RawCapture {
+        capture: VirtualCapture,
+        sel: PixelRect,
+    },
+    Composited(RgbaImage),
+    Uncomposited {
+        capture: VirtualCapture,
+        sel: PixelRect,
+        items: Vec<Annotation>,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -108,9 +126,11 @@ pub struct OverlaySession {
     commit_gen: u64,
     cached_commit: Option<(u64, PixelRect, RgbaImage)>,
     live_scratch: Option<RgbaImage>,
+    live_scratch_valid: bool,
     blur_scratch: BlurScratch,
     cached_toolbar: Option<CachedToolbar>,
     cached_badge: Option<(i32, i32, Pixmap)>,
+    badge_text_buf: String,
     cached_hint: Option<Pixmap>,
     toolbar_rect: Option<PixelRect>,
     prev_selection: Option<PixelRect>,
@@ -209,9 +229,11 @@ impl OverlaySession {
             commit_gen: 0,
             cached_commit: None,
             live_scratch: None,
+            live_scratch_valid: false,
             blur_scratch: BlurScratch::default(),
             cached_toolbar: None,
             cached_badge: None,
+            badge_text_buf: String::with_capacity(24),
             cached_hint: None,
             toolbar_rect: None,
             prev_selection: None,
@@ -252,10 +274,83 @@ impl OverlaySession {
     }
 
     /// Consumes the session (immediately dropping all monitor windows and softbuffer surfaces)
-    /// and returns the captured buffer, export rectangle, and annotations for async clipboard copy.
-    pub fn into_export_parts(self) -> (VirtualCapture, PixelRect, Vec<Annotation>) {
+    /// and returns the minimal payload needed for async clipboard copy.
+    pub fn into_export_parts(self) -> ExportPayload {
         let sel = self.effective_export_rect();
-        (self.capture, sel, self.stack.items)
+        if self.stack.items.is_empty() {
+            ExportPayload::RawCapture {
+                capture: self.capture,
+                sel,
+            }
+        } else if let Some((rev, rect, img)) = self.cached_commit
+            && rev == self.commit_gen
+            && rect == sel
+        {
+            ExportPayload::Composited(img)
+        } else {
+            ExportPayload::Uncomposited {
+                capture: self.capture,
+                sel,
+                items: self.stack.items,
+            }
+        }
+    }
+
+    /// Builds a minimal `SavePayload` for async file encoding (RGB24 directly for unannotated saves,
+    /// or taking the cached composited `RgbaImage` when annotations are present).
+    pub fn build_save_payload(&mut self, format: SaveFormat) -> SavePayload {
+        let sel = self
+            .effective_export_rect()
+            .clamped_to(self.capture.width as i32, self.capture.height as i32);
+        let w = sel.w.max(1) as u32;
+        let h = sel.h.max(1) as u32;
+
+        if self.stack.items.is_empty() {
+            if format != SaveFormat::Gif {
+                let mut data = vec![0u8; (w as usize) * (h as usize) * 3];
+                if sel.w > 0 && sel.h > 0 {
+                    self.capture.copy_rect_to_rgb24(sel, &mut data);
+                }
+                SavePayload::Rgb24 { data, w, h }
+            } else {
+                let mut data = vec![0u8; (w as usize) * (h as usize) * 4];
+                if sel.w > 0 && sel.h > 0 {
+                    self.capture.copy_rect_to_rgba(sel, &mut data);
+                }
+                SavePayload::Rgba { data, w, h }
+            }
+        } else if let Some((rev, rect, img)) = self.cached_commit.take()
+            && rev == self.commit_gen
+            && rect == sel
+        {
+            let (iw, ih) = img.dimensions();
+            SavePayload::Rgba {
+                data: img.into_raw(),
+                w: iw,
+                h: ih,
+            }
+        } else {
+            let img = composite_region_with_scratch(
+                &self.capture,
+                sel,
+                &self.stack.items,
+                None,
+                &mut self.blur_scratch,
+            );
+            let (iw, ih) = img.dimensions();
+            SavePayload::Rgba {
+                data: img.into_raw(),
+                w: iw,
+                h: ih,
+            }
+        }
+    }
+
+    fn release_annotation_caches(&mut self) {
+        self.cached_commit = None;
+        self.live_scratch = None;
+        self.live_scratch_valid = false;
+        self.blur_scratch.release();
     }
 
     /// Returns the next frame deadline if a throttled redraw is pending.
@@ -279,8 +374,7 @@ impl OverlaySession {
     pub fn set_save_dialog_active(&mut self, active: bool) {
         self.exporting_dialog = active;
         if active {
-            self.cached_commit = None;
-            self.live_scratch = None;
+            self.release_annotation_caches();
             for mw in &self.windows {
                 mw.window.set_window_level(WindowLevel::Normal);
             }
@@ -317,11 +411,11 @@ impl OverlaySession {
     }
 
     fn set_cursor_cached(&mut self, win_idx: usize, icon: CursorIcon) {
-        if let Some(mw) = self.windows.get_mut(win_idx) {
-            if mw.current_cursor != icon {
-                mw.current_cursor = icon;
-                mw.window.set_cursor(icon);
-            }
+        if let Some(mw) = self.windows.get_mut(win_idx)
+            && mw.current_cursor != icon
+        {
+            mw.current_cursor = icon;
+            mw.window.set_cursor(icon);
         }
     }
 
@@ -420,46 +514,43 @@ impl OverlaySession {
             return OverlayAction::CopyAndClose;
         }
 
-        if ctrl {
-            if let PhysicalKey::Code(code) = physical_key {
-                match code {
-                    KeyCode::KeyC => return OverlayAction::CopyAndClose,
-                    KeyCode::KeyS => return self.build_save_action(),
-                    KeyCode::KeyZ => {
-                        if self.stack.undo() {
-                            self.commit_gen += 1;
-                            self.prev_active_dirty = None;
-                            self.pending_pen_dirty = None;
-                            self.schedule_redraw(true);
+        if ctrl && let PhysicalKey::Code(code) = physical_key {
+            match code {
+                KeyCode::KeyC => return OverlayAction::CopyAndClose,
+                KeyCode::KeyS => return OverlayAction::RequestSave,
+                KeyCode::KeyZ => {
+                    if self.stack.undo() {
+                        self.commit_gen += 1;
+                        self.live_scratch = None;
+                        self.live_scratch_valid = false;
+                        if self.stack.is_empty() {
+                            self.release_annotation_caches();
                         }
-                        return OverlayAction::None;
+                        self.prev_active_dirty = None;
+                        self.pending_pen_dirty = None;
+                        self.schedule_redraw(true);
                     }
-                    KeyCode::KeyA => {
-                        let next_sel = Some(PixelRect {
-                            x: 0,
-                            y: 0,
-                            w: self.capture.width as i32,
-                            h: self.capture.height as i32,
-                        });
-                        if next_sel != self.selection {
-                            self.selection = next_sel;
-                            self.drag = DragMode::None;
-                            self.schedule_redraw(true);
-                        }
-                        return OverlayAction::None;
-                    }
-                    _ => {}
+                    return OverlayAction::None;
                 }
+                KeyCode::KeyA => {
+                    let next_sel = Some(PixelRect {
+                        x: 0,
+                        y: 0,
+                        w: self.capture.width as i32,
+                        h: self.capture.height as i32,
+                    });
+                    if next_sel != self.selection {
+                        self.selection = next_sel;
+                        self.drag = DragMode::None;
+                        self.schedule_redraw(true);
+                    }
+                    return OverlayAction::None;
+                }
+                _ => {}
             }
         }
 
         OverlayAction::None
-    }
-
-    fn build_save_action(&self) -> OverlayAction {
-        let sel = self.effective_export_rect();
-        let img = composite_region(&self.capture, sel, &self.stack.items, None);
-        OverlayAction::SaveAsync(img)
     }
 
     fn effective_export_rect(&self) -> PixelRect {
@@ -514,6 +605,7 @@ impl OverlaySession {
 
             self.stack.clear();
             self.commit_gen += 1;
+            self.release_annotation_caches();
             self.prev_active_dirty = None;
             self.pending_pen_dirty = None;
             self.active_tool = ToolKind::Select;
@@ -528,16 +620,44 @@ impl OverlaySession {
             match self.drag {
                 DragMode::DrawAnnotation => {
                     if let Some(ann) = self.stack.active.take() {
-                        self.stack.push(ann);
+                        let old_gen = self.commit_gen;
                         self.commit_gen += 1;
+                        let is_pen = matches!(ann, Annotation::Pen { .. });
+                        self.stack.push(ann);
+
+                        if let Some(sel) = self.selection
+                            && let Some((rev, rect, cached_img)) = self.cached_commit.as_mut()
+                            && *rev == old_gen
+                            && *rect == sel
+                        {
+                            if !is_pen
+                                && self.live_scratch_valid
+                                && let Some(scratch_img) = self.live_scratch.take()
+                                && scratch_img.dimensions() == cached_img.dimensions()
+                            {
+                                *cached_img = scratch_img;
+                            } else if let Some(last_ann) = self.stack.items.last() {
+                                apply_annotations_onto_with_scratch(
+                                    cached_img,
+                                    sel.x as f32,
+                                    sel.y as f32,
+                                    std::slice::from_ref(last_ann),
+                                    None,
+                                    &mut self.blur_scratch,
+                                );
+                            }
+                            *rev = self.commit_gen;
+                        }
                     }
+                    self.live_scratch = None;
+                    self.live_scratch_valid = false;
                     self.pending_pen_dirty = None;
                 }
                 DragMode::NewSelection { .. } => {
-                    if let Some(sel) = self.selection {
-                        if sel.w < 4 || sel.h < 4 {
-                            self.selection = None;
-                        }
+                    if let Some(sel) = self.selection
+                        && (sel.w < 4 || sel.h < 4)
+                    {
+                        self.selection = None;
                     }
                 }
                 _ => {}
@@ -578,6 +698,11 @@ impl OverlaySession {
             ToolbarHit::Undo => {
                 if self.stack.undo() {
                     self.commit_gen += 1;
+                    self.live_scratch = None;
+                    self.live_scratch_valid = false;
+                    if self.stack.is_empty() {
+                        self.release_annotation_caches();
+                    }
                     self.prev_active_dirty = None;
                     self.pending_pen_dirty = None;
                     self.schedule_redraw(true);
@@ -585,13 +710,14 @@ impl OverlaySession {
                 OverlayAction::None
             }
             ToolbarHit::Settings => OverlayAction::OpenSettings,
-            ToolbarHit::Save => self.build_save_action(),
+            ToolbarHit::Save => OverlayAction::RequestSave,
             ToolbarHit::Copy => OverlayAction::CopyAndClose,
             ToolbarHit::Cancel => OverlayAction::CancelAndClose,
         }
     }
 
     fn start_annotation(&mut self, x: f32, y: f32) {
+        self.live_scratch_valid = false;
         let color = PALETTE[self.color_idx].rgba;
         let width = STROKE_WIDTHS[self.thickness_idx];
         self.stack.active = Some(match self.active_tool {
@@ -703,8 +829,9 @@ impl OverlaySession {
                 if let Some(sel) = self.selection {
                     let cx = (mx.clamp(sel.x, sel.right().saturating_sub(1))) as f32;
                     let cy = (my.clamp(sel.y, sel.bottom().saturating_sub(1))) as f32;
+                    type PenSeg = ((f32, f32), (f32, f32), [u8; 4], f32);
                     let mut changed = false;
-                    let mut new_pen_seg: Option<((f32, f32), (f32, f32), [u8; 4], f32)> = None;
+                    let mut new_pen_seg: Option<PenSeg> = None;
 
                     if let Some(ann) = self.stack.active.as_mut() {
                         match ann {
@@ -725,40 +852,39 @@ impl OverlaySession {
                                 if *end != (cx, cy) {
                                     *end = (cx, cy);
                                     changed = true;
+                                    self.live_scratch_valid = false;
                                 }
                             }
                         }
                     }
 
-                    if let Some((p0, p1, color, width)) = new_pen_seg {
-                        let cache_matches = matches!(
+                    if let Some((p0, p1, color, width)) = new_pen_seg
+                        && self.live_scratch_valid
+                        && matches!(
                             &self.cached_commit,
                             Some((rev, rect, _)) if *rev == self.commit_gen && *rect == sel
+                        )
+                        && let Some(scratch) = self.live_scratch.as_mut()
+                        && scratch.dimensions() == (sel.w as u32, sel.h as u32)
+                    {
+                        draw_pen_segment(
+                            scratch,
+                            p0,
+                            p1,
+                            sel.x as f32,
+                            sel.y as f32,
+                            color,
+                            width,
                         );
-                        if cache_matches {
-                            if let Some(scratch) = self.live_scratch.as_mut() {
-                                if scratch.dimensions() == (sel.w as u32, sel.h as u32) {
-                                    draw_pen_segment(
-                                        scratch,
-                                        p0,
-                                        p1,
-                                        sel.x as f32,
-                                        sel.y as f32,
-                                        color,
-                                        width,
-                                    );
-                                    let pad = width.ceil() as i32 + 4;
-                                    let seg_rect = PixelRect::from_points(
-                                        p0.0.min(p1.0).floor() as i32 - pad,
-                                        p0.1.min(p1.1).floor() as i32 - pad,
-                                        p0.0.max(p1.0).ceil() as i32 + pad,
-                                        p0.1.max(p1.1).ceil() as i32 + pad,
-                                    );
-                                    self.pending_pen_dirty =
-                                        union_rects(&[self.pending_pen_dirty, Some(seg_rect)]);
-                                }
-                            }
-                        }
+                        let pad = width.ceil() as i32 + 4;
+                        let seg_rect = PixelRect::from_points(
+                            p0.0.min(p1.0).floor() as i32 - pad,
+                            p0.1.min(p1.1).floor() as i32 - pad,
+                            p0.0.max(p1.0).ceil() as i32 + pad,
+                            p0.1.max(p1.1).ceil() as i32 + pad,
+                        );
+                        self.pending_pen_dirty =
+                            union_rects(&[self.pending_pen_dirty, Some(seg_rect)]);
                     }
 
                     if changed {
@@ -818,7 +944,19 @@ impl OverlaySession {
             None => true,
         };
         if needs_rebuild {
-            let img = composite_region(&self.capture, sel, &self.stack.items, None);
+            let mut img = self
+                .cached_commit
+                .take()
+                .map(|(_, _, buf)| buf)
+                .unwrap_or_default();
+            composite_region_into(
+                &self.capture,
+                sel,
+                &self.stack.items,
+                None,
+                &mut self.blur_scratch,
+                &mut img,
+            );
             self.cached_commit = Some((self.commit_gen, sel, img));
         }
         needs_rebuild
@@ -826,17 +964,31 @@ impl OverlaySession {
 
     fn ensure_toolbar(&mut self) {
         let can_undo = !self.stack.is_empty();
-        let needs_rebuild = match &self.cached_toolbar {
-            Some(c) => {
-                c.tool != self.active_tool
-                    || c.color_idx != self.color_idx
-                    || c.thickness_idx != self.thickness_idx
-                    || c.can_undo != can_undo
-                    || c.hover != self.hover_hit
+        if let Some(c) = self.cached_toolbar.as_mut() {
+            if c.tool == self.active_tool
+                && c.color_idx == self.color_idx
+                && c.thickness_idx == self.thickness_idx
+                && c.can_undo == can_undo
+                && c.hover == self.hover_hit
+            {
+                return;
             }
-            None => true,
-        };
-        if needs_rebuild {
+            c.pixmap.data_mut().fill(0);
+            paint_toolbar_into(
+                &mut c.pixmap,
+                &mut c.buttons,
+                self.active_tool,
+                self.color_idx,
+                self.thickness_idx,
+                can_undo,
+                self.hover_hit,
+            );
+            c.tool = self.active_tool;
+            c.color_idx = self.color_idx;
+            c.thickness_idx = self.thickness_idx;
+            c.can_undo = can_undo;
+            c.hover = self.hover_hit;
+        } else {
             self.cached_toolbar = Some(build_toolbar_pixmap(
                 self.active_tool,
                 self.color_idx,
@@ -883,7 +1035,12 @@ impl OverlaySession {
             let rebuild_badge =
                 !matches!(&self.cached_badge, Some((bw, bh, _)) if *bw == sel.w && *bh == sel.h);
             if rebuild_badge {
-                self.cached_badge = Some((sel.w, sel.h, build_dimension_badge(sel.w, sel.h)));
+                build_dimension_badge_into(
+                    &mut self.badge_text_buf,
+                    &mut self.cached_badge,
+                    sel.w,
+                    sel.h,
+                );
             }
             if let Some((_, _, badge)) = &self.cached_badge {
                 let bw = badge.width() as i32;
@@ -950,18 +1107,17 @@ impl OverlaySession {
             let sel = self.selection.unwrap();
             let cache_rebuilt = self.ensure_committed_cache(sel);
             if let Some(active) = &self.stack.active {
-                if let Some(pen_rect) = self.pending_pen_dirty.take() {
-                    if !cache_rebuilt
-                        && self.prev_selection == self.selection
-                        && prev_tb == self.toolbar_rect
-                    {
-                        incremental_pen_rect = Some(pen_rect);
-                    }
+                if let Some(pen_rect) = self.pending_pen_dirty.take()
+                    && !cache_rebuilt
+                    && self.prev_selection == self.selection
+                    && prev_tb == self.toolbar_rect
+                {
+                    incremental_pen_rect = Some(pen_rect);
                 }
                 if incremental_pen_rect.is_none() {
                     let base_committed = &self.cached_commit.as_ref().unwrap().2;
                     let (bw, bh) = base_committed.dimensions();
-                    let mut need_full_copy = cache_rebuilt;
+                    let mut need_full_copy = cache_rebuilt || !self.live_scratch_valid;
                     let scratch = self.live_scratch.get_or_insert_with(|| {
                         need_full_copy = true;
                         RgbaImage::new(bw, bh)
@@ -1001,6 +1157,7 @@ impl OverlaySession {
                         Some(active),
                         &mut self.blur_scratch,
                     );
+                    self.live_scratch_valid = true;
                 }
             }
         } else {
@@ -1095,10 +1252,10 @@ impl OverlaySession {
                 if let Some(r) = badge_rect {
                     self.damage_rects.push(r);
                 }
-            } else if let Some(br) = badge_rect {
-                if self.damage_rects.iter().any(|d| d.intersects(br)) {
-                    self.damage_rects.push(br);
-                }
+            } else if let Some(br) = badge_rect
+                && self.damage_rects.iter().any(|d| d.intersects(br))
+            {
+                self.damage_rects.push(br);
             }
 
             if self.prev_hint_rect != hint_rect {
@@ -1412,7 +1569,8 @@ fn dim_xrgb_slice(dst: &mut [u32], src: &[u32]) {
 
 #[inline]
 fn orig_rgba_to_xrgb(dst: &mut [u32], src_rgba: &[u8]) {
-    for (d, rgba) in dst.iter_mut().zip(src_rgba.chunks_exact(4)) {
+    let (rgba_chunks, _) = src_rgba.as_chunks::<4>();
+    for (d, rgba) in dst.iter_mut().zip(rgba_chunks.iter()) {
         *d = ((rgba[0] as u32) << 16) | ((rgba[1] as u32) << 8) | (rgba[2] as u32);
     }
 }
@@ -1518,17 +1676,17 @@ fn disable_window_animations(window: &Window) {
     }
 
     const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3;
-    if let Ok(handle) = window.window_handle() {
-        if let RawWindowHandle::Win32(win32) = handle.as_raw() {
-            let disable: i32 = 1;
-            unsafe {
-                DwmSetWindowAttribute(
-                    win32.hwnd.get(),
-                    DWMWA_TRANSITIONS_FORCEDISABLED,
-                    &disable,
-                    std::mem::size_of::<i32>() as u32,
-                );
-            }
+    if let Ok(handle) = window.window_handle()
+        && let RawWindowHandle::Win32(win32) = handle.as_raw()
+    {
+        let disable: i32 = 1;
+        unsafe {
+            DwmSetWindowAttribute(
+                win32.hwnd.get(),
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                &disable,
+                std::mem::size_of::<i32>() as u32,
+            );
         }
     }
 }
@@ -1702,45 +1860,59 @@ fn draw_selection_chrome_clipped(
     }
 }
 
-fn build_dimension_badge(w: i32, h: i32) -> Pixmap {
-    let label = format!("{w} x {h} px");
-    build_pill_text(&label)
-}
-
-fn build_hint_badge(text: &str) -> Pixmap {
-    build_pill_text(text)
-}
-
-fn build_pill_text(text: &str) -> Pixmap {
+fn pill_text_dims(text: &str) -> (u32, u32) {
     let scale = 2i32;
     let char_adv = 6 * scale;
     let pad_x = 10;
     let pad_y = 6;
     let pw = (text.len() as i32 * char_adv + pad_x * 2).max(32) as u32;
     let ph = (7 * scale + pad_y * 2) as u32;
+    (pw, ph)
+}
+
+fn paint_pill_text(pix: &mut Pixmap, text: &str) {
+    let pw = pix.width();
+    let ph = pix.height();
+    draw_rounded_rect(pix, 0.5, 0.5, pw as f32 - 1.0, ph as f32 - 1.0, 6.0, [20, 22, 28, 225]);
+    stroke_rounded_rect(pix, 0.5, 0.5, pw as f32 - 1.0, ph as f32 - 1.0, 6.0, [71, 85, 105, 220], 1.0);
+    draw_bitmap_text(pix, text, 10, 6, 2, [241, 245, 249, 255]);
+}
+
+fn build_dimension_badge_into(
+    badge_text: &mut String,
+    cached_badge: &mut Option<(i32, i32, Pixmap)>,
+    w: i32,
+    h: i32,
+) {
+    badge_text.clear();
+    let _ = write!(badge_text, "{w} x {h} px");
+    let (pw, ph) = pill_text_dims(badge_text);
+    let mut pix = match cached_badge.take() {
+        Some((_, _, mut prev)) if prev.width() == pw && prev.height() == ph => {
+            prev.data_mut().fill(0);
+            prev
+        }
+        _ => Pixmap::new(pw, ph).unwrap(),
+    };
+    paint_pill_text(&mut pix, badge_text);
+    *cached_badge = Some((w, h, pix));
+}
+
+fn build_hint_badge(text: &str) -> Pixmap {
+    let (pw, ph) = pill_text_dims(text);
     let mut pix = Pixmap::new(pw, ph).unwrap();
-
-    draw_rounded_rect(&mut pix, 0.5, 0.5, pw as f32 - 1.0, ph as f32 - 1.0, 6.0, [20, 22, 28, 225]);
-    stroke_rounded_rect(&mut pix, 0.5, 0.5, pw as f32 - 1.0, ph as f32 - 1.0, 6.0, [71, 85, 105, 220], 1.0);
-
-    draw_bitmap_text(&mut pix, text, pad_x, pad_y, scale, [241, 245, 249, 255]);
+    paint_pill_text(&mut pix, text);
     pix
 }
 
-fn build_toolbar_pixmap(
-    active_tool: ToolKind,
-    color_idx: usize,
-    thickness_idx: usize,
-    can_undo: bool,
-    hover: Option<ToolbarHit>,
-) -> CachedToolbar {
+fn layout_toolbar(buttons: &mut Vec<ToolbarButton>) -> (u32, i32, i32, i32) {
+    buttons.clear();
     let h = 42i32;
     let btn_s = 30i32;
     let gap = 4i32;
     let swatch_s = 22i32;
     let mut x = 8i32;
     let by = (h - btn_s) / 2;
-    let mut buttons = Vec::with_capacity(16);
 
     let tools = [
         ToolKind::Select,
@@ -1810,42 +1982,53 @@ fn build_toolbar_pixmap(
     });
     x += btn_s + 8;
 
-    let total_w = x as u32;
-    let mut pix = Pixmap::new(total_w, h as u32).unwrap();
+    (x as u32, h, div1_x, div2_x)
+}
 
-    draw_rounded_rect(&mut pix, 0.5, 0.5, total_w as f32 - 1.0, h as f32 - 1.0, 9.0, [24, 24, 27, 236]);
-    stroke_rounded_rect(&mut pix, 0.5, 0.5, total_w as f32 - 1.0, h as f32 - 1.0, 9.0, [63, 63, 70, 240], 1.0);
+fn paint_toolbar_into(
+    pix: &mut Pixmap,
+    buttons: &mut Vec<ToolbarButton>,
+    active_tool: ToolKind,
+    color_idx: usize,
+    thickness_idx: usize,
+    can_undo: bool,
+    hover: Option<ToolbarHit>,
+) {
+    let (total_w, h, div1_x, div2_x) = layout_toolbar(buttons);
 
-    fill_solid_rect(&mut pix, div1_x as f32, 9.0, 1.0, (h - 18) as f32, [63, 63, 70, 220]);
-    fill_solid_rect(&mut pix, div2_x as f32, 9.0, 1.0, (h - 18) as f32, [63, 63, 70, 220]);
+    draw_rounded_rect(pix, 0.5, 0.5, total_w as f32 - 1.0, h as f32 - 1.0, 9.0, [24, 24, 27, 236]);
+    stroke_rounded_rect(pix, 0.5, 0.5, total_w as f32 - 1.0, h as f32 - 1.0, 9.0, [63, 63, 70, 240], 1.0);
 
-    for btn in &buttons {
+    fill_solid_rect(pix, div1_x as f32, 9.0, 1.0, (h - 18) as f32, [63, 63, 70, 220]);
+    fill_solid_rect(pix, div2_x as f32, 9.0, 1.0, (h - 18) as f32, [63, 63, 70, 220]);
+
+    for btn in buttons.iter() {
         let r = btn.rect;
         let is_hover = hover == Some(btn.hit);
         match btn.hit {
             ToolbarHit::Tool(t) => {
                 let is_active = active_tool == t;
                 if is_active {
-                    draw_rounded_rect(&mut pix, r.x as f32, r.y as f32, r.w as f32, r.h as f32, 6.0, [37, 99, 235, 240]);
+                    draw_rounded_rect(pix, r.x as f32, r.y as f32, r.w as f32, r.h as f32, 6.0, [37, 99, 235, 240]);
                 } else if is_hover {
-                    draw_rounded_rect(&mut pix, r.x as f32, r.y as f32, r.w as f32, r.h as f32, 6.0, [55, 65, 81, 200]);
+                    draw_rounded_rect(pix, r.x as f32, r.y as f32, r.w as f32, r.h as f32, 6.0, [55, 65, 81, 200]);
                 }
-                draw_tool_icon(&mut pix, t, r, [248, 250, 252, 255]);
+                draw_tool_icon(pix, t, r, [248, 250, 252, 255]);
             }
             ToolbarHit::Color(idx) => {
                 let cx = r.x as f32 + r.w as f32 * 0.5;
                 let cy = r.y as f32 + r.h as f32 * 0.5;
                 if idx == color_idx {
-                    draw_circle(&mut pix, cx, cy, 9.5, [255, 255, 255, 255]);
-                    draw_circle(&mut pix, cx, cy, 7.6, [24, 24, 27, 255]);
+                    draw_circle(pix, cx, cy, 9.5, [255, 255, 255, 255]);
+                    draw_circle(pix, cx, cy, 7.6, [24, 24, 27, 255]);
                 } else if is_hover {
-                    draw_circle(&mut pix, cx, cy, 8.8, [161, 161, 170, 220]);
+                    draw_circle(pix, cx, cy, 8.8, [161, 161, 170, 220]);
                 }
-                draw_circle(&mut pix, cx, cy, 6.2, PALETTE[idx].rgba);
+                draw_circle(pix, cx, cy, 6.2, PALETTE[idx].rgba);
             }
             ToolbarHit::Thickness => {
                 if is_hover {
-                    draw_rounded_rect(&mut pix, r.x as f32, r.y as f32, r.w as f32, r.h as f32, 6.0, [55, 65, 81, 200]);
+                    draw_rounded_rect(pix, r.x as f32, r.y as f32, r.w as f32, r.h as f32, 6.0, [55, 65, 81, 200]);
                 }
                 let radius = match thickness_idx {
                     0 => 2.3,
@@ -1853,7 +2036,7 @@ fn build_toolbar_pixmap(
                     _ => 6.0,
                 };
                 draw_circle(
-                    &mut pix,
+                    pix,
                     r.x as f32 + r.w as f32 * 0.5,
                     r.y as f32 + r.h as f32 * 0.5,
                     radius,
@@ -1862,36 +2045,57 @@ fn build_toolbar_pixmap(
             }
             ToolbarHit::Undo => {
                 if is_hover && can_undo {
-                    draw_rounded_rect(&mut pix, r.x as f32, r.y as f32, r.w as f32, r.h as f32, 6.0, [55, 65, 81, 200]);
+                    draw_rounded_rect(pix, r.x as f32, r.y as f32, r.w as f32, r.h as f32, 6.0, [55, 65, 81, 200]);
                 }
                 let col = if can_undo { [248, 250, 252, 255] } else { [100, 116, 139, 140] };
-                draw_undo_icon(&mut pix, r, col);
+                draw_undo_icon(pix, r, col);
             }
             ToolbarHit::Settings => {
                 if is_hover {
-                    draw_rounded_rect(&mut pix, r.x as f32, r.y as f32, r.w as f32, r.h as f32, 6.0, [55, 65, 81, 200]);
+                    draw_rounded_rect(pix, r.x as f32, r.y as f32, r.w as f32, r.h as f32, 6.0, [55, 65, 81, 200]);
                 }
-                draw_gear_icon(&mut pix, r, [248, 250, 252, 255]);
+                draw_gear_icon(pix, r, [248, 250, 252, 255]);
             }
             ToolbarHit::Save => {
                 if is_hover {
-                    draw_rounded_rect(&mut pix, r.x as f32, r.y as f32, r.w as f32, r.h as f32, 6.0, [55, 65, 81, 200]);
+                    draw_rounded_rect(pix, r.x as f32, r.y as f32, r.w as f32, r.h as f32, 6.0, [55, 65, 81, 200]);
                 }
-                draw_save_icon(&mut pix, r, [248, 250, 252, 255]);
+                draw_save_icon(pix, r, [248, 250, 252, 255]);
             }
             ToolbarHit::Copy => {
                 let bg = if is_hover { [22, 163, 74, 255] } else { [34, 197, 94, 235] };
-                draw_rounded_rect(&mut pix, r.x as f32, r.y as f32, r.w as f32, r.h as f32, 6.0, bg);
-                draw_copy_icon(&mut pix, r, [255, 255, 255, 255]);
+                draw_rounded_rect(pix, r.x as f32, r.y as f32, r.w as f32, r.h as f32, 6.0, bg);
+                draw_copy_icon(pix, r, [255, 255, 255, 255]);
             }
             ToolbarHit::Cancel => {
                 if is_hover {
-                    draw_rounded_rect(&mut pix, r.x as f32, r.y as f32, r.w as f32, r.h as f32, 6.0, [220, 38, 38, 220]);
+                    draw_rounded_rect(pix, r.x as f32, r.y as f32, r.w as f32, r.h as f32, 6.0, [220, 38, 38, 220]);
                 }
-                draw_close_icon(&mut pix, r, [248, 250, 252, 255]);
+                draw_close_icon(pix, r, [248, 250, 252, 255]);
             }
         }
     }
+}
+
+fn build_toolbar_pixmap(
+    active_tool: ToolKind,
+    color_idx: usize,
+    thickness_idx: usize,
+    can_undo: bool,
+    hover: Option<ToolbarHit>,
+) -> CachedToolbar {
+    let mut buttons = Vec::with_capacity(16);
+    let (total_w, h, _, _) = layout_toolbar(&mut buttons);
+    let mut pix = Pixmap::new(total_w, h as u32).unwrap();
+    paint_toolbar_into(
+        &mut pix,
+        &mut buttons,
+        active_tool,
+        color_idx,
+        thickness_idx,
+        can_undo,
+        hover,
+    );
 
     CachedToolbar {
         pixmap: pix,

@@ -24,7 +24,7 @@ use winit::window::WindowId;
 
 use crate::capture::VirtualCapture;
 use crate::config::{AppConfig, format_hotkey_label};
-use crate::overlay::{OverlayAction, OverlaySession};
+use crate::overlay::{ExportPayload, OverlayAction, OverlaySession};
 use crate::settings::{SettingsAction, SettingsWindow};
 
 #[derive(Debug)]
@@ -32,6 +32,7 @@ enum UserEvent {
     HotKey(GlobalHotKeyEvent),
     TrayClick,
     MenuAction(MenuId),
+    SavePathPicked(Result<Option<std::path::PathBuf>, String>),
     SaveFinished(Result<bool, String>),
     QuickExportDone,
     UpdateAvailable(updater::UpdateInfo),
@@ -211,7 +212,7 @@ impl App {
             updates_id,
             quit_id,
         });
-        trim_working_set();
+        reclaim_memory();
         if !self.startup_update_checked {
             self.startup_update_checked = true;
             spawn_update_check(self.proxy.clone(), false, 800);
@@ -226,10 +227,8 @@ impl App {
             return;
         }
         self.update_status = updater::UpdateStatus::Checking;
-        if is_manual {
-            if let Some(s) = &mut self.settings {
-                s.set_status(true, "Checking GitHub for updates...");
-            }
+        if is_manual && let Some(s) = &mut self.settings {
+            s.set_status(true, "Checking GitHub for updates...");
         }
         spawn_update_check(self.proxy.clone(), is_manual, 0);
     }
@@ -283,7 +282,7 @@ impl App {
         if self.instant && self.settings.is_none() {
             event_loop.exit();
         } else {
-            trim_working_set();
+            reclaim_memory();
         }
     }
 }
@@ -343,6 +342,33 @@ impl ApplicationHandler<UserEvent> for App {
                     _ => {}
                 }
             }
+            UserEvent::SavePathPicked(res) => match res {
+                Ok(Some(path)) => {
+                    if let Some(overlay) = &mut self.overlay {
+                        let default_format = self.config.default_format;
+                        let fmt = export::resolved_format(&path, default_format);
+                        let payload = overlay.build_save_payload(fmt);
+                        let proxy = self.proxy.clone();
+                        std::thread::spawn(move || {
+                            lower_thread_priority();
+                            let result = export::save_payload_to_path(payload, &path, default_format)
+                                .map(|()| true);
+                            let _ = proxy.send_event(UserEvent::SaveFinished(result));
+                        });
+                    }
+                }
+                Ok(None) => {
+                    if let Some(overlay) = &mut self.overlay {
+                        overlay.set_save_dialog_active(false);
+                    }
+                }
+                Err(err) => {
+                    eprintln!("Save error: {err}");
+                    if let Some(overlay) = &mut self.overlay {
+                        overlay.set_save_dialog_active(false);
+                    }
+                }
+            },
             UserEvent::SaveFinished(res) => match res {
                 Ok(true) => self.close_overlay(event_loop),
                 Ok(false) => {
@@ -358,7 +384,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             },
             UserEvent::QuickExportDone => {
-                trim_working_set();
+                reclaim_memory();
                 if self.instant && self.settings.is_none() {
                     event_loop.exit();
                 }
@@ -445,11 +471,11 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if let Some(overlay) = &mut self.overlay {
-            if let Some(deadline) = overlay.poll_redraw_deadline() {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
-                return;
-            }
+        if let Some(overlay) = &mut self.overlay
+            && let Some(deadline) = overlay.poll_redraw_deadline()
+        {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+            return;
         }
         event_loop.set_control_flow(ControlFlow::Wait);
     }
@@ -460,57 +486,57 @@ impl ApplicationHandler<UserEvent> for App {
         window_id: WindowId,
         event: WindowEvent,
     ) {
-        if let Some(settings) = self.settings.as_mut() {
-            if settings.window_id() == window_id {
-                match settings.handle_event(event, &self.config) {
-                    SettingsAction::None => {}
-                    SettingsAction::ApplyHotkey(hk) => self.apply_new_hotkey(hk),
-                    SettingsAction::SelectFormat(fmt) => {
-                        self.config.default_format = fmt;
-                        let _ = self.config.save();
-                        if let Some(s) = &mut self.settings {
-                            s.set_status(
-                                true,
-                                format!("Default save format: {}", fmt.short_label()),
-                            );
-                        }
-                    }
-                    SettingsAction::ToggleAutostart(enable) => match autostart::set_enabled(enable) {
-                        Ok(()) => {
-                            if let Some(s) = &mut self.settings {
-                                s.set_autostart(enable);
-                                let msg = if enable {
-                                    "Autostart at Windows login: ON"
-                                } else {
-                                    "Autostart at Windows login: OFF"
-                                };
-                                s.set_status(true, msg);
-                            }
-                        }
-                        Err(err) => {
-                            if let Some(s) = &mut self.settings {
-                                s.set_status(false, err);
-                            }
-                        }
-                    },
-                    SettingsAction::TakeScreenshot => {
-                        self.settings = None;
-                        self.capture_and_open(event_loop);
-                    }
-                    SettingsAction::CheckUpdates => {
-                        self.trigger_update_check(true);
-                    }
-                    SettingsAction::Close => {
-                        self.settings = None;
-                        if self.instant && self.overlay.is_none() {
-                            event_loop.exit();
-                        } else {
-                            trim_working_set();
-                        }
+        if let Some(settings) = self.settings.as_mut()
+            && settings.window_id() == window_id
+        {
+            match settings.handle_event(event, &self.config) {
+                SettingsAction::None => {}
+                SettingsAction::ApplyHotkey(hk) => self.apply_new_hotkey(hk),
+                SettingsAction::SelectFormat(fmt) => {
+                    self.config.default_format = fmt;
+                    let _ = self.config.save();
+                    if let Some(s) = &mut self.settings {
+                        s.set_status(
+                            true,
+                            format!("Default save format: {}", fmt.short_label()),
+                        );
                     }
                 }
-                return;
+                SettingsAction::ToggleAutostart(enable) => match autostart::set_enabled(enable) {
+                    Ok(()) => {
+                        if let Some(s) = &mut self.settings {
+                            s.set_autostart(enable);
+                            let msg = if enable {
+                                "Autostart at Windows login: ON"
+                            } else {
+                                "Autostart at Windows login: OFF"
+                            };
+                            s.set_status(true, msg);
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(s) = &mut self.settings {
+                            s.set_status(false, err);
+                        }
+                    }
+                },
+                SettingsAction::TakeScreenshot => {
+                    self.settings = None;
+                    self.capture_and_open(event_loop);
+                }
+                SettingsAction::CheckUpdates => {
+                    self.trigger_update_check(true);
+                }
+                SettingsAction::Close => {
+                    self.settings = None;
+                    if self.instant && self.overlay.is_none() {
+                        event_loop.exit();
+                    } else {
+                        reclaim_memory();
+                    }
+                }
             }
+            return;
         }
 
         let Some(overlay) = self.overlay.as_mut() else {
@@ -528,58 +554,56 @@ impl ApplicationHandler<UserEvent> for App {
             OverlayAction::OpenSettings => {
                 overlay.hide_immediately();
                 self.overlay = None;
-                trim_working_set();
+                reclaim_memory();
                 self.open_settings(event_loop);
             }
             OverlayAction::CopyAndClose => {
                 overlay.hide_immediately();
                 let owned = self.overlay.take().unwrap();
-                let (capture, sel, items) = owned.into_export_parts();
+                let payload = owned.into_export_parts();
                 let proxy = self.proxy.clone();
                 std::thread::spawn(move || {
                     lower_thread_priority();
-                    let is_full_single = items.is_empty()
-                        && capture.monitors.len() == 1
-                        && sel.x == 0
-                        && sel.y == 0
-                        && sel.w == capture.monitors[0].bounds.w
-                        && sel.h == capture.monitors[0].bounds.h;
-
-                    if is_full_single {
-                        let mon = &capture.monitors[0];
-                        if let Err(err) = export::copy_xrgb_to_clipboard(
-                            &mon.pixels_xrgb,
-                            mon.bounds.w as u32,
-                            mon.bounds.h as u32,
-                        ) {
-                            eprintln!("Clipboard copy failed: {err}");
+                    match payload {
+                        ExportPayload::RawCapture { capture, sel } => {
+                            if let Err(err) =
+                                export::copy_capture_region_to_clipboard(&capture, sel)
+                            {
+                                eprintln!("Clipboard copy failed: {err}");
+                            }
+                            drop(capture);
                         }
-                    } else {
-                        let img = tools::composite_region(&capture, sel, &items, None);
-                        if let Err(err) = export::copy_to_clipboard(&img) {
-                            eprintln!("Clipboard copy failed: {err}");
+                        ExportPayload::Composited(img) => {
+                            if let Err(err) = export::copy_to_clipboard(&img) {
+                                eprintln!("Clipboard copy failed: {err}");
+                            }
+                            drop(img);
+                        }
+                        ExportPayload::Uncomposited {
+                            capture,
+                            sel,
+                            items,
+                        } => {
+                            let img = tools::composite_region(&capture, sel, &items, None);
+                            drop(capture);
+                            drop(items);
+                            if let Err(err) = export::copy_to_clipboard(&img) {
+                                eprintln!("Clipboard copy failed: {err}");
+                            }
                         }
                     }
-                    drop(capture);
-                    drop(items);
                     let _ = proxy.send_event(UserEvent::QuickExportDone);
                 });
             }
-            OverlayAction::SaveAsync(img) => {
+            OverlayAction::RequestSave => {
                 overlay.set_save_dialog_active(true);
-                trim_working_set();
+                reclaim_memory();
                 let proxy = self.proxy.clone();
                 let default_format = self.config.default_format;
                 std::thread::spawn(move || {
                     lower_thread_priority();
-                    let result = match export::pick_save_path_isolated(default_format) {
-                        Ok(Some(path)) => export::save_image_to_path(&img, &path, default_format)
-                            .map(|()| true),
-                        Ok(None) => Ok(false),
-                        Err(err) => Err(err),
-                    };
-                    drop(img);
-                    let _ = proxy.send_event(UserEvent::SaveFinished(result));
+                    let res = export::pick_save_path_isolated(default_format);
+                    let _ = proxy.send_event(UserEvent::SavePathPicked(res));
                 });
             }
         }
@@ -604,7 +628,7 @@ fn spawn_update_check(proxy: EventLoopProxy<UserEvent>, is_manual: bool, delay_m
             }
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
-        trim_working_set();
+        reclaim_memory();
     });
 }
 
@@ -648,7 +672,8 @@ fn build_tray_icon() -> Icon {
     }
 
     let mut rgba = pix.take();
-    for px in rgba.chunks_exact_mut(4) {
+    let (rgba_chunks, _) = rgba.as_chunks_mut::<4>();
+    for px in rgba_chunks {
         let a = px[3];
         if a > 0 && a < 255 {
             let af = 255.0 / a as f32;
@@ -677,19 +702,25 @@ fn lower_thread_priority() {
 fn lower_thread_priority() {}
 
 #[cfg(target_os = "windows")]
-fn trim_working_set() {
+fn reclaim_memory() {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentProcess() -> isize;
+        fn GetProcessHeap() -> isize;
+        fn HeapCompact(h_heap: isize, dw_flags: u32) -> usize;
         fn SetProcessWorkingSetSize(h_process: isize, min: usize, max: usize) -> i32;
     }
     unsafe {
+        let heap = GetProcessHeap();
+        if heap != 0 {
+            HeapCompact(heap, 0);
+        }
         SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
 }
 
 #[cfg(not(target_os = "windows"))]
-fn trim_working_set() {}
+fn reclaim_memory() {}
 
 #[cfg(target_os = "windows")]
 fn ensure_per_monitor_dpi_aware() {

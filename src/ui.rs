@@ -1,4 +1,6 @@
-use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
+use tiny_skia::{
+    Color, FillRule, Paint, PathBuilder, Pixmap, PremultipliedColorU8, Rect, Stroke, Transform,
+};
 
 pub fn paint_rgba(c: [u8; 4]) -> Paint<'static> {
     let mut p = Paint::default();
@@ -35,6 +37,7 @@ pub fn draw_rounded_rect(pix: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f3
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn stroke_rounded_rect(
     pix: &mut Pixmap,
     x: f32,
@@ -85,38 +88,47 @@ pub fn blit_pixmap_clipped(
         return;
     }
 
-    for ty in min_y..max_y {
-        let py = ty - dst_y;
-        let row_dst = ty as usize * buf_w as usize;
-        let row_src = py as usize * pw as usize * 4;
+    let stride = buf_w as usize;
+    let pw_u = pw as usize;
+    let (data_px, _) = data.as_chunks::<4>();
+    let span = (max_x - min_x) as usize;
+    let src_x_off = (min_x - dst_x) as usize;
+    let dst_x_off = min_x as usize;
 
-        for tx in min_x..max_x {
-            let px = tx - dst_x;
-            let si = row_src + px as usize * 4;
-            let a = data[si + 3] as u32;
+    for ty in min_y..max_y {
+        let py = (ty - dst_y) as usize;
+        let src_row = &data_px[py * pw_u + src_x_off..][..span];
+        let dst_row = &mut buf[ty as usize * stride + dst_x_off..][..span];
+
+        for (&sp, d) in src_row.iter().zip(dst_row.iter_mut()) {
+            let a = sp[3] as u32;
             if a == 0 {
                 continue;
             }
-            let sr = data[si] as u32;
-            let sg = data[si + 1] as u32;
-            let sb = data[si + 2] as u32;
+            let sr = sp[0] as u32;
+            let sg = sp[1] as u32;
+            let sb = sp[2] as u32;
 
-            let dst_idx = row_dst + tx as usize;
             if a == 255 {
-                buf[dst_idx] = (sr << 16) | (sg << 8) | sb;
+                *d = (sr << 16) | (sg << 8) | sb;
             } else {
                 let inv_a = 255 - a;
-                let d = buf[dst_idx];
-                let dr = (d >> 16) & 0xFF;
-                let dg = (d >> 8) & 0xFF;
-                let db = d & 0xFF;
+                let prev = *d;
+                let dr = (prev >> 16) & 0xFF;
+                let dg = (prev >> 8) & 0xFF;
+                let db = prev & 0xFF;
                 let out_r = (sr + ((dr * inv_a) >> 8)).min(255);
                 let out_g = (sg + ((dg * inv_a) >> 8)).min(255);
                 let out_b = (sb + ((db * inv_a) >> 8)).min(255);
-                buf[dst_idx] = (out_r << 16) | (out_g << 8) | out_b;
+                *d = (out_r << 16) | (out_g << 8) | out_b;
             }
         }
     }
+}
+
+#[inline]
+fn div255_tiny_skia(x: u32) -> u8 {
+    ((x + 255) >> 8) as u8
 }
 
 /// Crisp 5x7 bitmap font renderer with zero external font files or shaping overhead.
@@ -128,17 +140,57 @@ pub fn draw_bitmap_text(
     scale: i32,
     col: [u8; 4],
 ) {
-    let paint = paint_rgba(col);
+    if scale <= 0 || col[3] == 0 {
+        return;
+    }
+    let pw = pix.width() as i32;
+    let ph = pix.height() as i32;
+    let stride = pw as usize;
+    let pixels = pix.pixels_mut();
+    let src_pm = Color::from_rgba8(col[0], col[1], col[2], col[3])
+        .premultiply()
+        .to_color_u8();
+    let opaque = col[3] == 255;
+    let inv_a = (255 - src_pm.alpha()) as u32;
+
     for (idx, ch) in text.chars().enumerate() {
         let glyph = glyph_5x7(ch);
         let gx = start_x + idx as i32 * 6 * scale;
-        for (row, bits) in glyph.iter().enumerate() {
+        if gx >= pw || gx + 5 * scale <= 0 {
+            continue;
+        }
+        for (row, &bits) in glyph.iter().enumerate() {
+            if bits == 0 {
+                continue;
+            }
+            let y0 = (start_y + row as i32 * scale).max(0);
+            let y1 = (start_y + (row as i32 + 1) * scale).min(ph);
+            if y0 >= y1 {
+                continue;
+            }
             for bit in 0..5 {
                 if (bits >> (4 - bit)) & 1 == 1 {
-                    let px = (gx + bit * scale) as f32;
-                    let py = (start_y + row as i32 * scale) as f32;
-                    if let Some(rc) = Rect::from_xywh(px, py, scale as f32, scale as f32) {
-                        pix.fill_rect(rc, &paint, Transform::identity(), None);
+                    let x0 = (gx + bit * scale).max(0);
+                    let x1 = (gx + (bit + 1) * scale).min(pw);
+                    if x0 >= x1 {
+                        continue;
+                    }
+                    let ux0 = x0 as usize;
+                    let ux1 = x1 as usize;
+                    for py in y0 as usize..y1 as usize {
+                        let dst_row = &mut pixels[py * stride + ux0..py * stride + ux1];
+                        if opaque {
+                            dst_row.fill(src_pm);
+                        } else {
+                            for d in dst_row.iter_mut() {
+                                let r = src_pm.red() + div255_tiny_skia(d.red() as u32 * inv_a);
+                                let g = src_pm.green() + div255_tiny_skia(d.green() as u32 * inv_a);
+                                let b = src_pm.blue() + div255_tiny_skia(d.blue() as u32 * inv_a);
+                                let a = src_pm.alpha() + div255_tiny_skia(d.alpha() as u32 * inv_a);
+                                *d = PremultipliedColorU8::from_rgba(r, g, b, a)
+                                    .unwrap_or(src_pm);
+                            }
+                        }
                     }
                 }
             }
@@ -231,5 +283,56 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
         '&' => [0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D],
         _ => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn draw_bitmap_text_ref(
+        pix: &mut Pixmap,
+        text: &str,
+        start_x: i32,
+        start_y: i32,
+        scale: i32,
+        col: [u8; 4],
+    ) {
+        let paint = paint_rgba(col);
+        for (idx, ch) in text.chars().enumerate() {
+            let glyph = glyph_5x7(ch);
+            let gx = start_x + idx as i32 * 6 * scale;
+            for (row, bits) in glyph.iter().enumerate() {
+                for bit in 0..5 {
+                    if (bits >> (4 - bit)) & 1 == 1 {
+                        let px = (gx + bit * scale) as f32;
+                        let py = (start_y + row as i32 * scale) as f32;
+                        if let Some(rc) = Rect::from_xywh(px, py, scale as f32, scale as f32) {
+                            pix.fill_rect(rc, &paint, Transform::identity(), None);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn draw_bitmap_text_matches_tiny_skia_fill_rect_pixel_for_pixel() {
+        for scale in [1, 2] {
+            for col in [[248, 250, 252, 255], [56, 189, 248, 180]] {
+                let mut fast = Pixmap::new(140, 32).unwrap();
+                let mut ref_pix = Pixmap::new(140, 32).unwrap();
+                draw_rounded_rect(&mut fast, 0.0, 0.0, 140.0, 32.0, 4.0, [24, 24, 27, 236]);
+                draw_rounded_rect(&mut ref_pix, 0.0, 0.0, 140.0, 32.0, 4.0, [24, 24, 27, 236]);
+
+                draw_bitmap_text(&mut fast, "1920 x 1080 px!", -3, 6, scale, col);
+                draw_bitmap_text_ref(&mut ref_pix, "1920 x 1080 px!", -3, 6, scale, col);
+                assert_eq!(
+                    fast.data(),
+                    ref_pix.data(),
+                    "Mismatch for scale={scale}, col={col:?}"
+                );
+            }
+        }
     }
 }
