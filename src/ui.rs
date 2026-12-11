@@ -652,6 +652,48 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
     }
 }
 
+/// Renders the FineShot application icon as un-premultiplied RGBA8 pixels at `size x size`.
+pub fn render_app_icon_rgba(size: u32) -> Vec<u8> {
+    let mut pix = Pixmap::new(size, size).expect("valid icon dimensions");
+    let scale = size as f32 / 32.0;
+
+    draw_rounded_rect(
+        &mut pix,
+        0.0,
+        0.0,
+        size as f32,
+        size as f32,
+        6.0 * scale,
+        [14, 165, 233, 255],
+    );
+
+    let fg_paint = paint_rgba([255, 255, 255, 255]);
+    if let Some(rc) = Rect::from_xywh(7.0 * scale, 8.0 * scale, 18.0 * scale, 16.0 * scale) {
+        let p = PathBuilder::from_rect(rc);
+        let stroke = Stroke {
+            width: 2.5 * scale,
+            ..Stroke::default()
+        };
+        pix.stroke_path(&p, &fg_paint, &stroke, Transform::identity(), None);
+    }
+    if let Some(dot) = PathBuilder::from_circle(16.0 * scale, 16.0 * scale, 3.2 * scale) {
+        pix.fill_path(&dot, &fg_paint, FillRule::Winding, Transform::identity(), None);
+    }
+
+    let mut rgba = pix.take();
+    let (rgba_chunks, _) = rgba.as_chunks_mut::<4>();
+    for px in rgba_chunks {
+        let a = px[3];
+        if a > 0 && a < 255 {
+            let af = 255.0 / a as f32;
+            px[0] = ((px[0] as f32 * af).round() as u32).min(255) as u8;
+            px[1] = ((px[1] as f32 * af).round() as u32).min(255) as u8;
+            px[2] = ((px[2] as f32 * af).round() as u32).min(255) as u8;
+        }
+    }
+    rgba
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -714,5 +756,14 @@ mod tests {
                 "Expected non-zero pixels for {font:?}"
             );
         }
+    }
+
+    #[test]
+    fn render_app_icon_rgba_produces_expected_buffer() {
+        let rgba = render_app_icon_rgba(32);
+        assert_eq!(rgba.len(), 32 * 32 * 4);
+        let (chunks, rem) = rgba.as_chunks::<4>();
+        assert!(rem.is_empty());
+        assert!(chunks.iter().any(|px| px[3] == 255));
     }
 }

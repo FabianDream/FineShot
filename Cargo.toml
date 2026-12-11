@@ -1,6 +1,6 @@
 [package]
 name = "fineshot"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 authors = ["Fabian"]
 license = "MIT"
@@ -19,6 +19,9 @@ global-hotkey = "0.10"
 [target.'cfg(not(target_os = "windows"))'.dependencies]
 xcap = "0.9.10"
 arboard = "3.7"
+
+[target.'cfg(windows)'.build-dependencies]
+tauri-winres = "0.3"
 
 [profile.release]
 opt-level = 2

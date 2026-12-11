@@ -8,7 +8,7 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
-use winit::window::{CursorIcon, Theme, Window, WindowId};
+use winit::window::{CursorIcon, Icon, Theme, Window, WindowId};
 
 use crate::color_picker::{
     ColorPickerState, PICKER_H, PICKER_W, PickerClick, PickerDrag, PickerHover,
@@ -106,11 +106,15 @@ impl SettingsWindow {
         hotkey_err: Option<&str>,
         autostart: bool,
     ) -> Result<Self, String> {
+        let icon_rgba = crate::ui::render_app_icon_rgba(32);
+        let window_icon = Icon::from_rgba(icon_rgba, 32, 32).ok();
+
         #[allow(unused_mut)]
         let mut attrs = Window::default_attributes()
             .with_title("FineShot Settings")
             .with_inner_size(LogicalSize::new(LOGICAL_W as f64, LOGICAL_H as f64))
             .with_theme(Some(Theme::Dark))
+            .with_window_icon(window_icon)
             .with_resizable(false)
             .with_visible(false);
 

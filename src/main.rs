@@ -15,7 +15,6 @@ use std::sync::Arc;
 
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
-use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton as TrayMouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use winit::application::ApplicationHandler;
@@ -659,54 +658,7 @@ fn spawn_update_check(proxy: EventLoopProxy<UserEvent>, is_manual: bool, delay_m
 
 fn build_tray_icon() -> Icon {
     let size = 32u32;
-    let mut pix = Pixmap::new(size, size).unwrap();
-
-    let mut bg_paint = Paint::default();
-    bg_paint.set_color(Color::from_rgba8(14, 165, 233, 255));
-    bg_paint.anti_alias = true;
-    let mut pb = PathBuilder::new();
-    let r = 6.0;
-    let w = 32.0;
-    pb.move_to(r, 0.0);
-    pb.line_to(w - r, 0.0);
-    pb.quad_to(w, 0.0, w, r);
-    pb.line_to(w, w - r);
-    pb.quad_to(w, w, w - r, w);
-    pb.line_to(r, w);
-    pb.quad_to(0.0, w, 0.0, w - r);
-    pb.line_to(0.0, r);
-    pb.quad_to(0.0, 0.0, r, 0.0);
-    pb.close();
-    if let Some(p) = pb.finish() {
-        pix.fill_path(&p, &bg_paint, FillRule::Winding, Transform::identity(), None);
-    }
-
-    let mut fg_paint = Paint::default();
-    fg_paint.set_color(Color::from_rgba8(255, 255, 255, 255));
-    fg_paint.anti_alias = true;
-    if let Some(rc) = Rect::from_xywh(7.0, 8.0, 18.0, 16.0) {
-        let p = PathBuilder::from_rect(rc);
-        let stroke = Stroke {
-            width: 2.5,
-            ..Stroke::default()
-        };
-        pix.stroke_path(&p, &fg_paint, &stroke, Transform::identity(), None);
-    }
-    if let Some(dot) = PathBuilder::from_circle(16.0, 16.0, 3.2) {
-        pix.fill_path(&dot, &fg_paint, FillRule::Winding, Transform::identity(), None);
-    }
-
-    let mut rgba = pix.take();
-    let (rgba_chunks, _) = rgba.as_chunks_mut::<4>();
-    for px in rgba_chunks {
-        let a = px[3];
-        if a > 0 && a < 255 {
-            let af = 255.0 / a as f32;
-            px[0] = ((px[0] as f32 * af).round() as u32).min(255) as u8;
-            px[1] = ((px[1] as f32 * af).round() as u32).min(255) as u8;
-            px[2] = ((px[2] as f32 * af).round() as u32).min(255) as u8;
-        }
-    }
+    let rgba = crate::ui::render_app_icon_rgba(size);
     Icon::from_rgba(rgba, size, size).expect("valid tray icon RGBA")
 }
 

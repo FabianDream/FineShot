@@ -65,18 +65,32 @@ jobs:
 
               if ($bump -eq "custom" -and $custom -ne "") {
                 $newVer = $custom
-              } elseif ($bump -eq "major") {
-                $major++
-                $minor = 0
-                $patch = 0
-                $newVer = "$major.$minor.$patch"
-              } elseif ($bump -eq "minor") {
-                $minor++
-                $patch = 0
-                $newVer = "$major.$minor.$patch"
               } else {
-                # patch
-                $patch++
+                # Ensure automatic bumps use at least the highest existing vX.Y.Z tag as base
+                $baseVer = [version]"$major.$minor.$patch"
+                foreach ($t in (git tag -l "v*")) {
+                  if ($t -match '^v(\d+)\.(\d+)\.(\d+)$') {
+                    $tagVer = [version]"$($matches[1]).$($matches[2]).$($matches[3])"
+                    if ($tagVer -gt $baseVer) {
+                      $baseVer = $tagVer
+                    }
+                  }
+                }
+                $major = $baseVer.Major
+                $minor = $baseVer.Minor
+                $patch = $baseVer.Build
+
+                if ($bump -eq "major") {
+                  $major++
+                  $minor = 0
+                  $patch = 0
+                } elseif ($bump -eq "minor") {
+                  $minor++
+                  $patch = 0
+                } else {
+                  # patch
+                  $patch++
+                }
                 $newVer = "$major.$minor.$patch"
               }
 
