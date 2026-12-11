@@ -21,8 +21,9 @@ pub struct SwatchColor {
     pub rgba: [u8; 4],
 }
 
-pub const PALETTE: [SwatchColor; 6] = [
-    SwatchColor { name: "Red", rgba: [239, 68, 68, 255] },
+pub const PALETTE: [SwatchColor; 7] = [
+    SwatchColor { name: "Red", rgba: [255, 24, 36, 255] },
+    SwatchColor { name: "Crimson", rgba: [255, 0, 85, 255] },
     SwatchColor { name: "Yellow", rgba: [250, 204, 21, 255] },
     SwatchColor { name: "Green", rgba: [34, 197, 94, 255] },
     SwatchColor { name: "Cyan", rgba: [34, 211, 238, 255] },

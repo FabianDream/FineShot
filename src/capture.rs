@@ -24,6 +24,25 @@ pub struct VirtualCapture {
 }
 
 impl VirtualCapture {
+    /// Samples the RGB colour of the captured pixel at virtual-desktop coordinates `(x, y)`.
+    pub fn sample_rgb(&self, x: i32, y: i32) -> Option<[u8; 3]> {
+        for mon in &self.monitors {
+            if mon.bounds.contains(x, y) {
+                let lx = (x - mon.bounds.x) as usize;
+                let ly = (y - mon.bounds.y) as usize;
+                let idx = ly * mon.bounds.w as usize + lx;
+                if let Some(&px) = mon.pixels_xrgb.get(idx) {
+                    return Some([
+                        ((px >> 16) & 0xFF) as u8,
+                        ((px >> 8) & 0xFF) as u8,
+                        (px & 0xFF) as u8,
+                    ]);
+                }
+            }
+        }
+        None
+    }
+
     /// Copies pixels inside `sel` (unified virtual-desktop coordinates) into a tightly packed
     /// `[R, G, B, 255]` `RgbaImage` buffer of size `sel.w * sel.h`.
     pub fn copy_rect_to_rgba(&self, sel: PixelRect, dst_rgba: &mut [u8]) {
@@ -680,6 +699,10 @@ mod tests {
         let row1_rgb = &rgb24[12..24];
         assert_eq!(&row1_rgb[0..3], &[10, 20, 30]);
         assert_eq!(&row1_rgb[6..9], &[200, 150, 100]);
+
+        assert_eq!(cap.sample_rgb(1, 1), Some([10, 20, 30]));
+        assert_eq!(cap.sample_rgb(5, 2), Some([200, 150, 100]));
+        assert_eq!(cap.sample_rgb(4, 0), None);
     }
 
     #[cfg(target_os = "windows")]

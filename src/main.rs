@@ -2,6 +2,7 @@
 
 mod autostart;
 mod capture;
+mod color_picker;
 mod config;
 mod export;
 mod overlay;
@@ -23,7 +24,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::window::WindowId;
 
 use crate::capture::VirtualCapture;
-use crate::config::{AppConfig, format_hotkey_label};
+use crate::config::{AppConfig, border_color_name, format_hex_rgb, format_hotkey_label};
 use crate::overlay::{ExportPayload, OverlayAction, OverlaySession};
 use crate::settings::{SettingsAction, SettingsWindow};
 
@@ -76,7 +77,7 @@ impl App {
         if self.overlay.is_some() {
             return;
         }
-        match OverlaySession::create(event_loop, cap) {
+        match OverlaySession::create(event_loop, cap, self.config.font, self.config.border_color) {
             Ok(session) => {
                 self.overlay = Some(session);
             }
@@ -500,6 +501,30 @@ impl ApplicationHandler<UserEvent> for App {
                             true,
                             format!("Default save format: {}", fmt.short_label()),
                         );
+                    }
+                }
+                SettingsAction::SelectFont(font) => {
+                    self.config.font = font;
+                    let _ = self.config.save();
+                    if let Some(s) = &mut self.settings {
+                        s.set_status(true, format!("Font: {}", font.label()));
+                    }
+                }
+                SettingsAction::PreviewBorderColor(rgb) => {
+                    self.config.border_color = rgb;
+                    if let Some(s) = &mut self.settings {
+                        s.mark_dirty_and_redraw();
+                    }
+                }
+                SettingsAction::SelectBorderColor(rgb) => {
+                    self.config.border_color = rgb;
+                    let _ = self.config.save();
+                    if let Some(s) = &mut self.settings {
+                        let label = match border_color_name(rgb) {
+                            Some(name) => format!("{name} ({})", format_hex_rgb(rgb)),
+                            None => format_hex_rgb(rgb),
+                        };
+                        s.set_status(true, format!("Border colour: {label}"));
                     }
                 }
                 SettingsAction::ToggleAutostart(enable) => match autostart::set_enabled(enable) {

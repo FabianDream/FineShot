@@ -13,7 +13,11 @@ use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Window, WindowId, WindowLevel};
 
 use crate::capture::{CapturedMonitor, VirtualCapture};
-use crate::config::SaveFormat;
+use crate::color_picker::{
+    ColorPickerState, PICKER_H, PICKER_W, PickerClick, PickerDrag, PickerHover,
+    draw_color_picker_button,
+};
+use crate::config::{SaveFormat, UiFont, rgb_to_xrgb};
 use crate::export::SavePayload;
 use crate::tools::{
     Annotation, AnnotationStack, BlurScratch, PALETTE, PixelRect, STROKE_WIDTHS, ToolKind,
@@ -21,7 +25,7 @@ use crate::tools::{
     draw_pen_segment,
 };
 use crate::ui::{
-    blit_pixmap_clipped, draw_bitmap_text, draw_rounded_rect, fill_solid_rect, paint_rgba,
+    blit_pixmap_clipped, draw_rounded_rect, draw_text, fill_solid_rect, measure_text, paint_rgba,
     stroke_rounded_rect,
 };
 
@@ -75,6 +79,7 @@ enum DragMode {
 enum ToolbarHit {
     Tool(ToolKind),
     Color(usize),
+    ColorPicker,
     Thickness,
     Undo,
     Settings,
@@ -92,7 +97,8 @@ struct CachedToolbar {
     pixmap: Pixmap,
     buttons: Vec<ToolbarButton>,
     tool: ToolKind,
-    color_idx: usize,
+    active_color: [u8; 4],
+    picker_open: bool,
     thickness_idx: usize,
     can_undo: bool,
     hover: Option<ToolbarHit>,
@@ -120,7 +126,14 @@ pub struct OverlaySession {
     mouse_pos: (i32, i32),
     modifiers: ModifiersState,
     active_tool: ToolKind,
-    color_idx: usize,
+    active_color: [u8; 4],
+    picker_open: bool,
+    eyedropper_active: bool,
+    color_picker: ColorPickerState,
+    picker_hover: PickerHover,
+    cached_picker_pix: Option<Pixmap>,
+    picker_rect: Option<PixelRect>,
+    prev_picker_rect: Option<PixelRect>,
     thickness_idx: usize,
     stack: AnnotationStack,
     commit_gen: u64,
@@ -146,10 +159,17 @@ pub struct OverlaySession {
     redraw_pending: bool,
     hover_hit: Option<ToolbarHit>,
     exporting_dialog: bool,
+    font: UiFont,
+    border_color: [u8; 3],
 }
 
 impl OverlaySession {
-    pub fn create(event_loop: &ActiveEventLoop, capture: VirtualCapture) -> Result<Self, String> {
+    pub fn create(
+        event_loop: &ActiveEventLoop,
+        capture: VirtualCapture,
+        font: UiFont,
+        border_color: [u8; 3],
+    ) -> Result<Self, String> {
         let mut windows = Vec::with_capacity(capture.monitors.len());
 
         for mon in &capture.monitors {
@@ -223,7 +243,18 @@ impl OverlaySession {
             mouse_pos: (i32::MIN, i32::MIN),
             modifiers: ModifiersState::empty(),
             active_tool: ToolKind::Select,
-            color_idx: 0,
+            active_color: PALETTE[0].rgba,
+            picker_open: false,
+            eyedropper_active: false,
+            color_picker: ColorPickerState::from_rgb([
+                PALETTE[0].rgba[0],
+                PALETTE[0].rgba[1],
+                PALETTE[0].rgba[2],
+            ]),
+            picker_hover: PickerHover::None,
+            cached_picker_pix: None,
+            picker_rect: None,
+            prev_picker_rect: None,
             thickness_idx: 1,
             stack: AnnotationStack::default(),
             commit_gen: 0,
@@ -249,6 +280,8 @@ impl OverlaySession {
             redraw_pending: false,
             hover_hit: None,
             exporting_dialog: false,
+            font,
+            border_color,
         };
 
         // Paint the initial frozen desktop onto all monitor surfaces before revealing them.
@@ -493,7 +526,23 @@ impl OverlaySession {
                 }
                 match button {
                     MouseButton::Right if state == ElementState::Pressed => {
-                        OverlayAction::CancelAndClose
+                        if self.eyedropper_active {
+                            self.eyedropper_active = false;
+                            let (mx, my) = self.mouse_pos;
+                            self.update_cursor(win_idx, mx, my);
+                            self.schedule_redraw(false);
+                            OverlayAction::None
+                        } else if self.picker_open {
+                            self.picker_open = false;
+                            self.color_picker.drag = PickerDrag::None;
+                            self.picker_hover = PickerHover::None;
+                            let (mx, my) = self.mouse_pos;
+                            self.update_cursor(win_idx, mx, my);
+                            self.schedule_redraw(false);
+                            OverlayAction::None
+                        } else {
+                            OverlayAction::CancelAndClose
+                        }
                     }
                     MouseButton::Left => self.on_left_mouse(win_idx, state),
                     _ => OverlayAction::None,
@@ -508,9 +557,36 @@ impl OverlaySession {
         let ctrl = self.modifiers.control_key();
 
         if matches!(logical_key, Key::Named(NamedKey::Escape)) {
+            if self.eyedropper_active {
+                self.eyedropper_active = false;
+                let (mx, my) = self.mouse_pos;
+                for idx in 0..self.windows.len() {
+                    self.update_cursor(idx, mx, my);
+                }
+                self.schedule_redraw(false);
+                return OverlayAction::None;
+            }
+            if self.picker_open {
+                self.picker_open = false;
+                self.color_picker.drag = PickerDrag::None;
+                self.picker_hover = PickerHover::None;
+                let (mx, my) = self.mouse_pos;
+                for idx in 0..self.windows.len() {
+                    self.update_cursor(idx, mx, my);
+                }
+                self.schedule_redraw(false);
+                return OverlayAction::None;
+            }
             return OverlayAction::CancelAndClose;
         }
         if matches!(logical_key, Key::Named(NamedKey::Enter)) {
+            if self.picker_open {
+                self.picker_open = false;
+                self.color_picker.drag = PickerDrag::None;
+                self.picker_hover = PickerHover::None;
+                self.schedule_redraw(false);
+                return OverlayAction::None;
+            }
             return OverlayAction::CopyAndClose;
         }
 
@@ -572,6 +648,76 @@ impl OverlaySession {
         };
 
         if state == ElementState::Pressed {
+            if self.eyedropper_active {
+                if self.hit_test_toolbar(mx, my) == Some(ToolbarHit::Cancel) {
+                    return OverlayAction::CancelAndClose;
+                }
+                if let Some(rgb) = self.capture.sample_rgb(mx, my) {
+                    self.active_color = [rgb[0], rgb[1], rgb[2], 255];
+                    self.color_picker.sync_from_rgb(rgb);
+                    if self.active_tool == ToolKind::Select || self.active_tool == ToolKind::Blur {
+                        self.active_tool = ToolKind::Pen;
+                    }
+                }
+                self.eyedropper_active = false;
+                self.update_cursor(win_idx, mx, my);
+                self.schedule_redraw(false);
+                return OverlayAction::None;
+            }
+
+            if self.picker_open
+                && let Some(pr) = self.picker_rect
+            {
+                match self
+                    .color_picker
+                    .handle_press(mx - pr.x, my - pr.y, true)
+                {
+                    PickerClick::ColorChanged(rgb) => {
+                        self.active_color = [rgb[0], rgb[1], rgb[2], 255];
+                        if self.active_tool == ToolKind::Select
+                            || self.active_tool == ToolKind::Blur
+                        {
+                            self.active_tool = ToolKind::Pen;
+                        }
+                        self.schedule_redraw(false);
+                        return OverlayAction::None;
+                    }
+                    PickerClick::Eyedropper => {
+                        self.eyedropper_active = true;
+                        self.picker_open = false;
+                        self.picker_hover = PickerHover::None;
+                        self.update_cursor(win_idx, mx, my);
+                        self.schedule_redraw(false);
+                        return OverlayAction::None;
+                    }
+                    PickerClick::Done => {
+                        self.picker_open = false;
+                        self.picker_hover = PickerHover::None;
+                        self.update_cursor(win_idx, mx, my);
+                        self.schedule_redraw(false);
+                        return OverlayAction::None;
+                    }
+                    PickerClick::Inside => {
+                        return OverlayAction::None;
+                    }
+                    PickerClick::Outside => {
+                        self.picker_open = false;
+                        self.picker_hover = PickerHover::None;
+                        if let Some(hit) = self.hit_test_toolbar(mx, my) {
+                            if hit == ToolbarHit::ColorPicker {
+                                self.update_cursor(win_idx, mx, my);
+                                self.schedule_redraw(false);
+                                return OverlayAction::None;
+                            }
+                            return self.activate_toolbar_hit(hit);
+                        }
+                        self.update_cursor(win_idx, mx, my);
+                        self.schedule_redraw(false);
+                        return OverlayAction::None;
+                    }
+                }
+            }
+
             if let Some(hit) = self.hit_test_toolbar(mx, my) {
                 return self.activate_toolbar_hit(hit);
             }
@@ -609,6 +755,10 @@ impl OverlaySession {
             self.prev_active_dirty = None;
             self.pending_pen_dirty = None;
             self.active_tool = ToolKind::Select;
+            self.picker_open = false;
+            self.eyedropper_active = false;
+            self.color_picker.drag = PickerDrag::None;
+            self.picker_hover = PickerHover::None;
             self.selection = Some(PixelRect::from_points(mx, my, mx, my));
             self.drag = DragMode::NewSelection {
                 anchor_x: mx,
@@ -617,6 +767,10 @@ impl OverlaySession {
             self.schedule_redraw(true);
             OverlayAction::None
         } else {
+            if self.color_picker.handle_release() {
+                self.schedule_redraw(false);
+                return OverlayAction::None;
+            }
             match self.drag {
                 DragMode::DrawAnnotation => {
                     if let Some(ann) = self.stack.active.take() {
@@ -682,12 +836,34 @@ impl OverlaySession {
             }
             ToolbarHit::Color(idx) => {
                 if idx < PALETTE.len() {
-                    self.color_idx = idx;
+                    self.active_color = PALETTE[idx].rgba;
+                    self.color_picker.sync_from_rgb([
+                        self.active_color[0],
+                        self.active_color[1],
+                        self.active_color[2],
+                    ]);
                     if self.active_tool == ToolKind::Select || self.active_tool == ToolKind::Blur {
                         self.active_tool = ToolKind::Pen;
                     }
                     self.schedule_redraw(false);
                 }
+                OverlayAction::None
+            }
+            ToolbarHit::ColorPicker => {
+                self.picker_open = !self.picker_open;
+                self.eyedropper_active = false;
+                self.picker_hover = PickerHover::None;
+                if self.picker_open {
+                    self.color_picker.sync_from_rgb([
+                        self.active_color[0],
+                        self.active_color[1],
+                        self.active_color[2],
+                    ]);
+                    if self.active_tool == ToolKind::Select || self.active_tool == ToolKind::Blur {
+                        self.active_tool = ToolKind::Pen;
+                    }
+                }
+                self.schedule_redraw(false);
                 OverlayAction::None
             }
             ToolbarHit::Thickness => {
@@ -718,7 +894,7 @@ impl OverlaySession {
 
     fn start_annotation(&mut self, x: f32, y: f32) {
         self.live_scratch_valid = false;
-        let color = PALETTE[self.color_idx].rgba;
+        let color = self.active_color;
         let width = STROKE_WIDTHS[self.thickness_idx];
         self.stack.active = Some(match self.active_tool {
             ToolKind::Pen => Annotation::Pen {
@@ -760,10 +936,45 @@ impl OverlaySession {
 
         match self.drag {
             DragMode::None => {
+                if self.color_picker.drag != PickerDrag::None {
+                    if let Some(pr) = self.picker_rect
+                        && let Some(rgb) = self.color_picker.handle_move(mx - pr.x, my - pr.y)
+                    {
+                        self.active_color = [rgb[0], rgb[1], rgb[2], 255];
+                        self.schedule_redraw(false);
+                    }
+                    return;
+                }
+                if self.eyedropper_active {
+                    self.set_cursor_cached(win_idx, CursorIcon::Crosshair);
+                    return;
+                }
+                if self.picker_open
+                    && let Some(pr) = self.picker_rect
+                    && pr.contains(mx, my)
+                {
+                    let prev_ph = self.picker_hover;
+                    let prev_hover = self.hover_hit;
+                    self.picker_hover =
+                        ColorPickerState::hover_at(mx - pr.x, my - pr.y, true);
+                    self.hover_hit = None;
+                    let icon = match self.picker_hover {
+                        PickerHover::Sv | PickerHover::Hue => CursorIcon::Crosshair,
+                        PickerHover::Eyedropper | PickerHover::Done => CursorIcon::Pointer,
+                        PickerHover::None => CursorIcon::Default,
+                    };
+                    self.set_cursor_cached(win_idx, icon);
+                    if prev_ph != self.picker_hover || prev_hover.is_some() {
+                        self.schedule_redraw(false);
+                    }
+                    return;
+                }
+                let prev_ph = self.picker_hover;
+                self.picker_hover = PickerHover::None;
                 let prev_hover = self.hover_hit;
                 self.hover_hit = self.hit_test_toolbar(mx, my);
                 self.update_cursor(win_idx, mx, my);
-                if prev_hover != self.hover_hit {
+                if prev_hover != self.hover_hit || prev_ph != self.picker_hover {
                     self.schedule_redraw(false);
                 }
             }
@@ -896,6 +1107,22 @@ impl OverlaySession {
     }
 
     fn update_cursor(&mut self, win_idx: usize, mx: i32, my: i32) {
+        if self.eyedropper_active {
+            self.set_cursor_cached(win_idx, CursorIcon::Crosshair);
+            return;
+        }
+        if self.picker_open
+            && let Some(pr) = self.picker_rect
+            && pr.contains(mx, my)
+        {
+            let icon = match ColorPickerState::hover_at(mx - pr.x, my - pr.y, true) {
+                PickerHover::Sv | PickerHover::Hue => CursorIcon::Crosshair,
+                PickerHover::Eyedropper | PickerHover::Done => CursorIcon::Pointer,
+                PickerHover::None => CursorIcon::Default,
+            };
+            self.set_cursor_cached(win_idx, icon);
+            return;
+        }
         if self.hit_test_toolbar(mx, my).is_some() {
             self.set_cursor_cached(win_idx, CursorIcon::Pointer);
             return;
@@ -966,7 +1193,8 @@ impl OverlaySession {
         let can_undo = !self.stack.is_empty();
         if let Some(c) = self.cached_toolbar.as_mut() {
             if c.tool == self.active_tool
-                && c.color_idx == self.color_idx
+                && c.active_color == self.active_color
+                && c.picker_open == self.picker_open
                 && c.thickness_idx == self.thickness_idx
                 && c.can_undo == can_undo
                 && c.hover == self.hover_hit
@@ -978,23 +1206,28 @@ impl OverlaySession {
                 &mut c.pixmap,
                 &mut c.buttons,
                 self.active_tool,
-                self.color_idx,
+                self.active_color,
+                self.picker_open,
                 self.thickness_idx,
                 can_undo,
                 self.hover_hit,
+                self.border_color,
             );
             c.tool = self.active_tool;
-            c.color_idx = self.color_idx;
+            c.active_color = self.active_color;
+            c.picker_open = self.picker_open;
             c.thickness_idx = self.thickness_idx;
             c.can_undo = can_undo;
             c.hover = self.hover_hit;
         } else {
             self.cached_toolbar = Some(build_toolbar_pixmap(
                 self.active_tool,
-                self.color_idx,
+                self.active_color,
+                self.picker_open,
                 self.thickness_idx,
                 can_undo,
                 self.hover_hit,
+                self.border_color,
             ));
         }
     }
@@ -1002,6 +1235,7 @@ impl OverlaySession {
     fn render(&mut self) {
         self.last_render = Instant::now();
         let prev_tb = self.toolbar_rect;
+        let prev_picker = self.prev_picker_rect;
         let show_toolbar = self.selection.is_some_and(|s| s.w >= 4 && s.h >= 4)
             && !matches!(
                 self.drag,
@@ -1013,17 +1247,49 @@ impl OverlaySession {
         if show_toolbar {
             self.ensure_toolbar();
             if let (Some(sel), Some(tb)) = (self.selection, &self.cached_toolbar) {
-                self.toolbar_rect = Some(place_toolbar(
+                let tb_rect = place_toolbar(
                     sel,
                     tb.pixmap.width() as i32,
                     tb.pixmap.height() as i32,
                     &self.capture.monitors,
                     self.capture.width as i32,
                     self.capture.height as i32,
-                ));
+                );
+                self.toolbar_rect = Some(tb_rect);
+                if self.picker_open {
+                    let btn_cx = tb
+                        .buttons
+                        .iter()
+                        .find(|b| b.hit == ToolbarHit::ColorPicker)
+                        .map(|b| tb_rect.x + b.rect.x + b.rect.w / 2)
+                        .unwrap_or(tb_rect.x + tb_rect.w / 2);
+                    self.picker_rect = Some(place_color_picker(
+                        tb_rect,
+                        btn_cx,
+                        &self.capture.monitors,
+                        self.capture.width as i32,
+                        self.capture.height as i32,
+                    ));
+                    let pix = self
+                        .cached_picker_pix
+                        .get_or_insert_with(|| Pixmap::new(PICKER_W as u32, PICKER_H as u32).unwrap());
+                    pix.data_mut().fill(0);
+                    self.color_picker.render_into(
+                        pix,
+                        0,
+                        0,
+                        self.font,
+                        self.border_color,
+                        self.picker_hover,
+                        true,
+                    );
+                } else {
+                    self.picker_rect = None;
+                }
             }
         } else {
             self.toolbar_rect = None;
+            self.picker_rect = None;
         }
 
         let total_w = self.capture.width as i32;
@@ -1038,6 +1304,8 @@ impl OverlaySession {
                 build_dimension_badge_into(
                     &mut self.badge_text_buf,
                     &mut self.cached_badge,
+                    self.font,
+                    self.border_color,
                     sel.w,
                     sel.h,
                 );
@@ -1073,7 +1341,11 @@ impl OverlaySession {
             }
         } else if matches!(self.drag, DragMode::None) {
             if self.cached_hint.is_none() {
-                self.cached_hint = Some(build_hint_badge("DRAG TO SELECT  |  ESC CANCEL"));
+                self.cached_hint = Some(build_hint_badge(
+                    "DRAG TO SELECT  |  ESC CANCEL",
+                    self.font,
+                    self.border_color,
+                ));
             }
             if let Some(hint) = &self.cached_hint {
                 let mon_bounds = self
@@ -1169,9 +1441,15 @@ impl OverlaySession {
         self.damage_rects.clear();
         if let Some(pen_rect) = incremental_pen_rect {
             self.damage_rects.push(pen_rect);
-        } else if !self.needs_scene_damage && prev_tb == self.toolbar_rect {
+        } else if !self.needs_scene_damage
+            && prev_tb == self.toolbar_rect
+            && prev_picker == self.picker_rect
+        {
             if let Some(tb) = self.toolbar_rect {
                 self.damage_rects.push(tb);
+            }
+            if let Some(pr) = self.picker_rect {
+                self.damage_rects.push(pr);
             }
         } else if matches!(self.drag, DragMode::DrawAnnotation)
             && self.prev_selection == self.selection
@@ -1275,6 +1553,14 @@ impl OverlaySession {
                     self.damage_rects.push(r);
                 }
             }
+            if prev_picker != self.picker_rect {
+                if let Some(r) = prev_picker {
+                    self.damage_rects.push(r);
+                }
+                if let Some(r) = self.picker_rect {
+                    self.damage_rects.push(r);
+                }
+            }
         }
 
         self.damage_rects.retain_mut(|r| {
@@ -1291,6 +1577,8 @@ impl OverlaySession {
         } else {
             None
         };
+
+        let border_color_xrgb = rgb_to_xrgb(self.border_color);
 
         for (m_idx, mw) in self.windows.iter_mut().enumerate() {
             let mon_cap = &self.capture.monitors[m_idx];
@@ -1336,6 +1624,7 @@ impl OverlaySession {
                         mon_bounds,
                         full_local,
                         self.selection,
+                        border_color_xrgb,
                         ann_img_opt,
                         badge_rect,
                         self.cached_badge.as_ref().map(|b| &b.2),
@@ -1343,6 +1632,10 @@ impl OverlaySession {
                         self.cached_hint.as_ref(),
                         self.toolbar_rect,
                         self.cached_toolbar.as_ref().map(|t| &t.pixmap),
+                        self.picker_rect,
+                        self.picker_open
+                            .then_some(self.cached_picker_pix.as_ref())
+                            .flatten(),
                     );
                 }
                 mw.has_painted_base = true;
@@ -1371,6 +1664,7 @@ impl OverlaySession {
                         mon_bounds,
                         local_dmg,
                         self.selection,
+                        border_color_xrgb,
                         ann_img_opt,
                         badge_rect,
                         self.cached_badge.as_ref().map(|b| &b.2),
@@ -1378,6 +1672,10 @@ impl OverlaySession {
                         self.cached_hint.as_ref(),
                         self.toolbar_rect,
                         self.cached_toolbar.as_ref().map(|t| &t.pixmap),
+                        self.picker_rect,
+                        self.picker_open
+                            .then_some(self.cached_picker_pix.as_ref())
+                            .flatten(),
                     );
                     self.soft_rects.push(softbuffer::Rect {
                         x: local_dmg.x as u32,
@@ -1396,6 +1694,7 @@ impl OverlaySession {
         self.prev_badge_rect = badge_rect;
         self.prev_hint_rect = hint_rect;
         self.prev_active_dirty = cur_active_dirty;
+        self.prev_picker_rect = self.picker_rect;
         self.needs_scene_damage = false;
     }
 }
@@ -1408,6 +1707,7 @@ fn blit_local_damage(
     mon_bounds: PixelRect,
     local_dmg: PixelRect,
     selection: Option<PixelRect>,
+    border_color_xrgb: u32,
     ann_img_opt: Option<&RgbaImage>,
     badge_rect: Option<PixelRect>,
     badge_pix: Option<&Pixmap>,
@@ -1415,6 +1715,8 @@ fn blit_local_damage(
     hint_pix: Option<&Pixmap>,
     toolbar_rect: Option<PixelRect>,
     toolbar_pix: Option<&Pixmap>,
+    picker_rect: Option<PixelRect>,
+    picker_pix: Option<&Pixmap>,
 ) {
     let cap_w = mon_bounds.w as usize;
     let dx0 = local_dmg.x as usize;
@@ -1514,6 +1816,7 @@ fn blit_local_damage(
             mon_bounds.h,
             lsel,
             local_dmg,
+            border_color_xrgb,
         );
         if let (Some(br), Some(badge)) = (badge_rect, badge_pix) {
             blit_pixmap_clipped(
@@ -1552,6 +1855,21 @@ fn blit_local_damage(
             tb,
             tb_rect.x - mon_bounds.x,
             tb_rect.y - mon_bounds.y,
+            local_dmg.x,
+            local_dmg.y,
+            local_dmg.right(),
+            local_dmg.bottom(),
+        );
+    }
+
+    if let (Some(pr), Some(ppix)) = (picker_rect, picker_pix) {
+        blit_pixmap_clipped(
+            buffer,
+            buf_stride as i32,
+            mon_bounds.h,
+            ppix,
+            pr.x - mon_bounds.x,
+            pr.y - mon_bounds.y,
             local_dmg.x,
             local_dmg.y,
             local_dmg.right(),
@@ -1773,12 +2091,52 @@ fn place_toolbar(
     }
 }
 
+fn place_color_picker(
+    tb_rect: PixelRect,
+    btn_center_x: i32,
+    monitors: &[CapturedMonitor],
+    total_w: i32,
+    total_h: i32,
+) -> PixelRect {
+    let bounds = monitors
+        .iter()
+        .find(|m| m.bounds.contains(btn_center_x, tb_rect.y))
+        .map(|m| m.bounds)
+        .unwrap_or(PixelRect {
+            x: 0,
+            y: 0,
+            w: total_w,
+            h: total_h,
+        });
+
+    let pad = 8;
+    let x = (btn_center_x - PICKER_W / 2)
+        .clamp(bounds.x + pad, (bounds.right() - PICKER_W - pad).max(bounds.x + pad));
+    let below_y = tb_rect.bottom() + 6;
+    let above_y = tb_rect.y - PICKER_H - 6;
+    let y = if below_y + PICKER_H + pad <= bounds.bottom() {
+        below_y
+    } else if above_y >= bounds.y + pad {
+        above_y
+    } else {
+        (bounds.bottom() - PICKER_H - pad).max(bounds.y + pad)
+    };
+
+    PixelRect {
+        x,
+        y,
+        w: PICKER_W,
+        h: PICKER_H,
+    }
+}
+
 fn draw_selection_chrome_clipped(
     buf: &mut [u32],
     buf_stride: i32,
     buf_h: i32,
     sel: PixelRect,
     clip: PixelRect,
+    border_color_xrgb: u32,
 ) {
     if sel.right() <= 0 || sel.bottom() <= 0 || sel.x >= buf_stride || sel.y >= buf_h {
         return;
@@ -1794,7 +2152,7 @@ fn draw_selection_chrome_clipped(
     let cx1 = clip.right().min(buf_stride);
     let cy1 = clip.bottom().min(buf_h);
 
-    let border_col = 0x00_38BDF8;
+    let border_col = border_color_xrgb;
     let h_min = x0.max(cx0);
     let h_max = (x1 + 1).min(cx1);
     if h_min < h_max {
@@ -1860,33 +2218,52 @@ fn draw_selection_chrome_clipped(
     }
 }
 
-fn pill_text_dims(text: &str) -> (u32, u32) {
-    let scale = 2i32;
-    let char_adv = 6 * scale;
+fn pill_text_dims(font: UiFont, text: &str) -> (u32, u32) {
+    let (tw, th) = measure_text(font, text, 2);
     let pad_x = 10;
     let pad_y = 6;
-    let pw = (text.len() as i32 * char_adv + pad_x * 2).max(32) as u32;
-    let ph = (7 * scale + pad_y * 2) as u32;
+    let pw = (tw + pad_x * 2).max(32) as u32;
+    let ph = (th + pad_y * 2).max(24) as u32;
     (pw, ph)
 }
 
-fn paint_pill_text(pix: &mut Pixmap, text: &str) {
+fn paint_pill_text(pix: &mut Pixmap, font: UiFont, border_color: [u8; 3], text: &str) {
     let pw = pix.width();
     let ph = pix.height();
+    let (tw, th) = measure_text(font, text, 2);
     draw_rounded_rect(pix, 0.5, 0.5, pw as f32 - 1.0, ph as f32 - 1.0, 6.0, [20, 22, 28, 225]);
-    stroke_rounded_rect(pix, 0.5, 0.5, pw as f32 - 1.0, ph as f32 - 1.0, 6.0, [71, 85, 105, 220], 1.0);
-    draw_bitmap_text(pix, text, 10, 6, 2, [241, 245, 249, 255]);
+    stroke_rounded_rect(
+        pix,
+        0.5,
+        0.5,
+        pw as f32 - 1.0,
+        ph as f32 - 1.0,
+        6.0,
+        [border_color[0], border_color[1], border_color[2], 220],
+        1.0,
+    );
+    draw_text(
+        pix,
+        font,
+        text,
+        (pw as i32 - tw) / 2,
+        (ph as i32 - th) / 2,
+        2,
+        [241, 245, 249, 255],
+    );
 }
 
 fn build_dimension_badge_into(
     badge_text: &mut String,
     cached_badge: &mut Option<(i32, i32, Pixmap)>,
+    font: UiFont,
+    border_color: [u8; 3],
     w: i32,
     h: i32,
 ) {
     badge_text.clear();
     let _ = write!(badge_text, "{w} x {h} px");
-    let (pw, ph) = pill_text_dims(badge_text);
+    let (pw, ph) = pill_text_dims(font, badge_text);
     let mut pix = match cached_badge.take() {
         Some((_, _, mut prev)) if prev.width() == pw && prev.height() == ph => {
             prev.data_mut().fill(0);
@@ -1894,14 +2271,14 @@ fn build_dimension_badge_into(
         }
         _ => Pixmap::new(pw, ph).unwrap(),
     };
-    paint_pill_text(&mut pix, badge_text);
+    paint_pill_text(&mut pix, font, border_color, badge_text);
     *cached_badge = Some((w, h, pix));
 }
 
-fn build_hint_badge(text: &str) -> Pixmap {
-    let (pw, ph) = pill_text_dims(text);
+fn build_hint_badge(text: &str, font: UiFont, border_color: [u8; 3]) -> Pixmap {
+    let (pw, ph) = pill_text_dims(font, text);
     let mut pix = Pixmap::new(pw, ph).unwrap();
-    paint_pill_text(&mut pix, text);
+    paint_pill_text(&mut pix, font, border_color, text);
     pix
 }
 
@@ -1941,7 +2318,11 @@ fn layout_toolbar(buttons: &mut Vec<ToolbarButton>) -> (u32, i32, i32, i32) {
         });
         x += swatch_s + 3;
     }
-    x += 2;
+    buttons.push(ToolbarButton {
+        rect: PixelRect { x, y: sy, w: swatch_s, h: swatch_s },
+        hit: ToolbarHit::ColorPicker,
+    });
+    x += swatch_s + 5;
 
     buttons.push(ToolbarButton {
         rect: PixelRect { x, y: by, w: btn_s, h: btn_s },
@@ -1985,19 +2366,31 @@ fn layout_toolbar(buttons: &mut Vec<ToolbarButton>) -> (u32, i32, i32, i32) {
     (x as u32, h, div1_x, div2_x)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_toolbar_into(
     pix: &mut Pixmap,
     buttons: &mut Vec<ToolbarButton>,
     active_tool: ToolKind,
-    color_idx: usize,
+    active_color: [u8; 4],
+    picker_open: bool,
     thickness_idx: usize,
     can_undo: bool,
     hover: Option<ToolbarHit>,
+    border_color: [u8; 3],
 ) {
     let (total_w, h, div1_x, div2_x) = layout_toolbar(buttons);
 
     draw_rounded_rect(pix, 0.5, 0.5, total_w as f32 - 1.0, h as f32 - 1.0, 9.0, [24, 24, 27, 236]);
-    stroke_rounded_rect(pix, 0.5, 0.5, total_w as f32 - 1.0, h as f32 - 1.0, 9.0, [63, 63, 70, 240], 1.0);
+    stroke_rounded_rect(
+        pix,
+        0.5,
+        0.5,
+        total_w as f32 - 1.0,
+        h as f32 - 1.0,
+        9.0,
+        [border_color[0], border_color[1], border_color[2], 200],
+        1.0,
+    );
 
     fill_solid_rect(pix, div1_x as f32, 9.0, 1.0, (h - 18) as f32, [63, 63, 70, 220]);
     fill_solid_rect(pix, div2_x as f32, 9.0, 1.0, (h - 18) as f32, [63, 63, 70, 220]);
@@ -2018,13 +2411,28 @@ fn paint_toolbar_into(
             ToolbarHit::Color(idx) => {
                 let cx = r.x as f32 + r.w as f32 * 0.5;
                 let cy = r.y as f32 + r.h as f32 * 0.5;
-                if idx == color_idx {
+                if PALETTE[idx].rgba == active_color {
                     draw_circle(pix, cx, cy, 9.5, [255, 255, 255, 255]);
                     draw_circle(pix, cx, cy, 7.6, [24, 24, 27, 255]);
                 } else if is_hover {
                     draw_circle(pix, cx, cy, 8.8, [161, 161, 170, 220]);
                 }
                 draw_circle(pix, cx, cy, 6.2, PALETTE[idx].rgba);
+            }
+            ToolbarHit::ColorPicker => {
+                let cx = r.x as f32 + r.w as f32 * 0.5;
+                let cy = r.y as f32 + r.h as f32 * 0.5;
+                let custom_active = !PALETTE.iter().any(|s| s.rgba == active_color);
+                draw_color_picker_button(
+                    pix,
+                    cx,
+                    cy,
+                    7.4,
+                    [active_color[0], active_color[1], active_color[2]],
+                    [24, 24, 27, 255],
+                    picker_open || custom_active,
+                    is_hover,
+                );
             }
             ToolbarHit::Thickness => {
                 if is_hover {
@@ -2040,7 +2448,7 @@ fn paint_toolbar_into(
                     r.x as f32 + r.w as f32 * 0.5,
                     r.y as f32 + r.h as f32 * 0.5,
                     radius,
-                    PALETTE[color_idx].rgba,
+                    active_color,
                 );
             }
             ToolbarHit::Undo => {
@@ -2079,10 +2487,12 @@ fn paint_toolbar_into(
 
 fn build_toolbar_pixmap(
     active_tool: ToolKind,
-    color_idx: usize,
+    active_color: [u8; 4],
+    picker_open: bool,
     thickness_idx: usize,
     can_undo: bool,
     hover: Option<ToolbarHit>,
+    border_color: [u8; 3],
 ) -> CachedToolbar {
     let mut buttons = Vec::with_capacity(16);
     let (total_w, h, _, _) = layout_toolbar(&mut buttons);
@@ -2091,17 +2501,20 @@ fn build_toolbar_pixmap(
         &mut pix,
         &mut buttons,
         active_tool,
-        color_idx,
+        active_color,
+        picker_open,
         thickness_idx,
         can_undo,
         hover,
+        border_color,
     );
 
     CachedToolbar {
         pixmap: pix,
         buttons,
         tool: active_tool,
-        color_idx,
+        active_color,
+        picker_open,
         thickness_idx,
         can_undo,
         hover,

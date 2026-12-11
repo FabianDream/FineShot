@@ -96,11 +96,129 @@ impl SaveFormat {
     }
 }
 
+/// Selectable UI fonts for Settings and Overlay badges.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum UiFont {
+    #[default]
+    Pixel,
+    SegoeUi,
+    Consolas,
+    Arial,
+    Georgia,
+    Verdana,
+}
+
+impl UiFont {
+    pub const ALL: [UiFont; 6] = [
+        UiFont::Pixel,
+        UiFont::SegoeUi,
+        UiFont::Consolas,
+        UiFont::Arial,
+        UiFont::Georgia,
+        UiFont::Verdana,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            UiFont::Pixel => "pixel",
+            UiFont::SegoeUi => "segoe_ui",
+            UiFont::Consolas => "consolas",
+            UiFont::Arial => "arial",
+            UiFont::Georgia => "georgia",
+            UiFont::Verdana => "verdana",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            UiFont::Pixel => "Pixel",
+            UiFont::SegoeUi => "Segoe UI",
+            UiFont::Consolas => "Consolas",
+            UiFont::Arial => "Arial",
+            UiFont::Georgia => "Georgia",
+            UiFont::Verdana => "Verdana",
+        }
+    }
+
+    pub fn win32_face(self) -> Option<&'static str> {
+        match self {
+            UiFont::Pixel => None,
+            UiFont::SegoeUi => Some("Segoe UI"),
+            UiFont::Consolas => Some("Consolas"),
+            UiFont::Arial => Some("Arial"),
+            UiFont::Georgia => Some("Georgia"),
+            UiFont::Verdana => Some("Verdana"),
+        }
+    }
+
+    pub fn from_id(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "pixel" => Some(UiFont::Pixel),
+            "segoe_ui" | "segoe ui" | "segoeui" => Some(UiFont::SegoeUi),
+            "consolas" => Some(UiFont::Consolas),
+            "arial" => Some(UiFont::Arial),
+            "georgia" => Some(UiFont::Georgia),
+            "verdana" => Some(UiFont::Verdana),
+            _ => None,
+        }
+    }
+}
+
+/// Preset border colour entry shown in Settings.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BorderColorPreset {
+    pub name: &'static str,
+    pub rgb: [u8; 3],
+}
+
+pub const DEFAULT_BORDER_COLOR: [u8; 3] = [56, 189, 248];
+
+pub const BORDER_COLOR_PRESETS: [BorderColorPreset; 9] = [
+    BorderColorPreset { name: "Sky", rgb: [56, 189, 248] },
+    BorderColorPreset { name: "Blue", rgb: [59, 130, 246] },
+    BorderColorPreset { name: "Green", rgb: [34, 197, 94] },
+    BorderColorPreset { name: "Yellow", rgb: [250, 204, 21] },
+    BorderColorPreset { name: "Orange", rgb: [255, 115, 29] },
+    BorderColorPreset { name: "Red", rgb: [255, 24, 36] },
+    BorderColorPreset { name: "Crimson", rgb: [255, 0, 85] },
+    BorderColorPreset { name: "Purple", rgb: [168, 85, 247] },
+    BorderColorPreset { name: "White", rgb: [248, 250, 252] },
+];
+
+pub fn parse_hex_rgb(s: &str) -> Option<[u8; 3]> {
+    let hex = s.trim().strip_prefix('#').unwrap_or(s.trim());
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some([r, g, b])
+}
+
+pub fn format_hex_rgb(rgb: [u8; 3]) -> String {
+    format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])
+}
+
+#[inline]
+pub fn rgb_to_xrgb(rgb: [u8; 3]) -> u32 {
+    ((rgb[0] as u32) << 16) | ((rgb[1] as u32) << 8) | (rgb[2] as u32)
+}
+
+pub fn border_color_name(rgb: [u8; 3]) -> Option<&'static str> {
+    BORDER_COLOR_PRESETS
+        .iter()
+        .find(|p| p.rgb == rgb)
+        .map(|p| p.name)
+}
+
 /// Persistent user configuration stored in `%APPDATA%\FineShot\config.ini`.
 #[derive(Clone, Debug)]
 pub struct AppConfig {
     pub hotkey: String,
     pub default_format: SaveFormat,
+    pub font: UiFont,
+    pub border_color: [u8; 3],
 }
 
 impl Default for AppConfig {
@@ -108,6 +226,8 @@ impl Default for AppConfig {
         Self {
             hotkey: "PrintScreen".to_string(),
             default_format: SaveFormat::Png,
+            font: UiFont::Pixel,
+            border_color: DEFAULT_BORDER_COLOR,
         }
     }
 }
@@ -153,6 +273,16 @@ impl AppConfig {
                             cfg.default_format = fmt;
                         }
                     }
+                    "font" => {
+                        if let Some(font) = UiFont::from_id(val) {
+                            cfg.font = font;
+                        }
+                    }
+                    "border_color" => {
+                        if let Some(rgb) = parse_hex_rgb(val) {
+                            cfg.border_color = rgb;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -162,9 +292,11 @@ impl AppConfig {
 
     pub fn serialize(&self) -> String {
         format!(
-            "hotkey={}\ndefault_format={}\n",
+            "hotkey={}\ndefault_format={}\nfont={}\nborder_color={}\n",
             self.hotkey,
-            self.default_format.ext()
+            self.default_format.ext(),
+            self.font.id(),
+            format_hex_rgb(self.border_color),
         )
     }
 
@@ -339,17 +471,42 @@ mod tests {
         let cfg = AppConfig {
             hotkey: "control+shift+KeyS".to_string(),
             default_format: SaveFormat::Jpeg,
+            font: UiFont::Consolas,
+            border_color: [239, 68, 68],
         };
         let parsed = AppConfig::parse(&cfg.serialize());
         assert_eq!(parsed.hotkey, "control+shift+KeyS");
         assert_eq!(parsed.default_format, SaveFormat::Jpeg);
+        assert_eq!(parsed.font, UiFont::Consolas);
+        assert_eq!(parsed.border_color, [239, 68, 68]);
     }
 
     #[test]
     fn invalid_config_values_fall_back_safely() {
-        let parsed = AppConfig::parse("hotkey=NotARealKey\ndefault_format=xyz\n");
+        let parsed = AppConfig::parse(
+            "hotkey=NotARealKey\ndefault_format=xyz\nfont=ComicSans\nborder_color=nope\n",
+        );
         assert_eq!(parsed.hotkey, "PrintScreen");
         assert_eq!(parsed.default_format, SaveFormat::Png);
+        assert_eq!(parsed.font, UiFont::Pixel);
+        assert_eq!(parsed.border_color, DEFAULT_BORDER_COLOR);
+    }
+
+    #[test]
+    fn hex_rgb_parses_and_formats_roundtrip() {
+        assert_eq!(parse_hex_rgb("#38bdf8"), Some([56, 189, 248]));
+        assert_eq!(parse_hex_rgb("  ef4444 "), Some([239, 68, 68]));
+        assert_eq!(parse_hex_rgb("#12345"), None);
+        assert_eq!(parse_hex_rgb("#GGGGGG"), None);
+        assert_eq!(format_hex_rgb([56, 189, 248]), "#38BDF8");
+        assert_eq!(rgb_to_xrgb([56, 189, 248]), 0x0038_BDF8);
+    }
+
+    #[test]
+    fn ui_font_ids_roundtrip_all_variants() {
+        for &font in &UiFont::ALL {
+            assert_eq!(UiFont::from_id(font.id()), Some(font));
+        }
     }
 
     #[test]
