@@ -151,24 +151,17 @@ impl AnnotationStack {
     }
 }
 
-/// Reusable scratch buffers for zero-allocation O(W*H) privacy blur.
+/// Reuse the horizontal rows still needed by the vertical window and its RGB sums.
 #[derive(Default)]
 pub struct BlurScratch {
-    buf_a: Vec<u8>,
-    buf_b: Vec<u8>,
-    col_r: Vec<u32>,
-    col_g: Vec<u32>,
-    col_b: Vec<u32>,
+    rows: Vec<[u8; 3]>,
+    sums: Vec<[u32; 3]>,
 }
 
 impl BlurScratch {
     /// Frees internal scratch allocations when annotations are cleared or idle.
     pub fn release(&mut self) {
-        self.buf_a = Vec::new();
-        self.buf_b = Vec::new();
-        self.col_r = Vec::new();
-        self.col_g = Vec::new();
-        self.col_b = Vec::new();
+        *self = Self::default();
     }
 }
 
@@ -290,7 +283,7 @@ pub fn draw_pen_segment(
     }
     if let Some(mut pixmap) = PixmapMut::from_bytes(target.as_mut(), w, h) {
         let paint = make_paint(color);
-        let mut pb = PathBuilder::new();
+        let mut pb = PathBuilder::with_capacity(2, 2);
         pb.move_to(p0.0 - offset_x, p0.1 - offset_y);
         pb.line_to(p1.0 - offset_x, p1.1 - offset_y);
         if let Some(path) = pb.finish() {
@@ -321,169 +314,112 @@ fn div_win(sum: u32, win: u32, recip: u64) -> u8 {
     }
 }
 
-/// Single-threaded, cache-linear O(W*H) 2-pass separable box blur over `rect` inside `img`,
-/// storing compact RGB24 scratch buffers with zero per-frame allocations.
+/// Horizontal box filter with edge extension. Round to RGB8 here, not after
+/// the vertical pass: the intermediate rounding is part of the blur's output.
+fn blur_row(src: &[[u8; 4]], dst: &mut [[u8; 3]], r: usize, win: u32, recip: u64) {
+    let last = src.len() - 1;
+    let right = r.min(last);
+    let mut sum = [0u32; 3];
+    for c in 0..3 {
+        sum[c] = src[0][c] as u32 * r as u32 + src[last][c] as u32 * (r - right) as u32;
+    }
+    for pixel in &src[..=right] {
+        for c in 0..3 {
+            sum[c] += pixel[c] as u32;
+        }
+    }
+
+    for (x, pixel) in dst.iter_mut().enumerate() {
+        *pixel = sum.map(|s| div_win(s, win, recip));
+        let outgoing = src[x.saturating_sub(r)];
+        let incoming = src[(x + r + 1).min(last)];
+        for c in 0..3 {
+            sum[c] = sum[c] + incoming[c] as u32 - outgoing[c] as u32;
+        }
+    }
+}
+
+/// Two separable box blurs in place. The scratch size depends on the window
+/// height rather than the area of the selection.
 pub fn apply_privacy_blur_with_scratch(
     img: &mut RgbaImage,
     rect: PixelRect,
     radius: usize,
     scratch: &mut BlurScratch,
 ) {
-    let img_w = img.width() as i32;
-    let img_h = img.height() as i32;
-    let rect = rect.clamped_to(img_w, img_h);
+    let rect = rect.clamped_to(img.width() as i32, img.height() as i32);
     if rect.w <= 1 || rect.h <= 1 {
         return;
     }
 
     let rw = rect.w as usize;
     let rh = rect.h as usize;
-    let rx = rect.x as usize;
-    let ry = rect.y as usize;
-    let row_bytes = rw * 3;
-    let needed_bytes = rh * row_bytes;
-    let img_stride = img.width() as usize * 4;
+    let stride = img.width() as usize;
+    let origin = rect.y as usize * stride + rect.x as usize;
     let r = radius.max(2);
     let win = (2 * r + 1) as u32;
     let recip = (1u64 << 32).div_ceil(win as u64);
 
-    scratch.buf_a.resize(needed_bytes, 0);
-    scratch.buf_b.resize(needed_bytes, 0);
-    scratch.col_r.resize(rw, 0);
-    scratch.col_g.resize(rw, 0);
-    scratch.col_b.resize(rw, 0);
+    // One extra slot keeps the outgoing row intact while we filter the
+    // incoming row. Short selections need only one slot per actual row.
+    let slots = rh.min(win as usize + 1);
+    scratch.rows.resize(slots * rw, [0; 3]);
+    scratch.sums.resize(rw, [0; 3]);
+    let rows = &mut scratch.rows;
+    let sums = &mut scratch.sums;
+    let (pixels, _) = img.as_mut().as_chunks_mut::<4>();
+    let source = |y: usize| {
+        let start = origin + y * stride;
+        start..start + rw
+    };
+    let slot = |y: usize| {
+        let start = (y % slots) * rw;
+        start..start + rw
+    };
 
-    let buf_a = &mut scratch.buf_a[..needed_bytes];
-    let buf_b = &mut scratch.buf_b[..needed_bytes];
-    let col_r = &mut scratch.col_r[..rw];
-    let col_g = &mut scratch.col_g[..rw];
-    let col_b = &mut scratch.col_b[..rw];
-
-    {
-        let raw = img.as_raw();
-        for row in 0..rh {
-            let src_start = (ry + row) * img_stride + rx * 4;
-            let dst_start = row * row_bytes;
-            let (src_px, _) = raw[src_start..src_start + rw * 4].as_chunks::<4>();
-            let (dst_px, _) = buf_a[dst_start..dst_start + row_bytes].as_chunks_mut::<3>();
-            for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
-                *d = [s[0], s[1], s[2]];
-            }
-        }
-    }
-
-    // Two separable H+V passes yield a smooth quadratic/Gaussian-like privacy blur.
-    for _pass in 0..2 {
-        // Horizontal sliding-window pass: buf_a -> buf_b
-        for y in 0..rh {
-            let row_off = y * row_bytes;
-            let (src_px, _) = buf_a[row_off..row_off + row_bytes].as_chunks::<3>();
-            let (dst_px, _) = buf_b[row_off..row_off + row_bytes].as_chunks_mut::<3>();
-
-            let right_init = r.min(rw - 1);
-            let mut sum_r = src_px[0][0] as u32 * r as u32;
-            let mut sum_g = src_px[0][1] as u32 * r as u32;
-            let mut sum_b = src_px[0][2] as u32 * r as u32;
-
-            for px in &src_px[..=right_init] {
-                sum_r += px[0] as u32;
-                sum_g += px[1] as u32;
-                sum_b += px[2] as u32;
-            }
-            if right_init < r {
-                let pad = (r - right_init) as u32;
-                let last = src_px[rw - 1];
-                sum_r += last[0] as u32 * pad;
-                sum_g += last[1] as u32 * pad;
-                sum_b += last[2] as u32 * pad;
-            }
-
-            for (x, d) in dst_px.iter_mut().enumerate() {
-                d[0] = div_win(sum_r, win, recip);
-                d[1] = div_win(sum_g, win, recip);
-                d[2] = div_win(sum_b, win, recip);
-
-                let sp = src_px[x.saturating_sub(r)];
-                let ap = src_px[(x + r + 1).min(rw - 1)];
-                sum_r = sum_r + ap[0] as u32 - sp[0] as u32;
-                sum_g = sum_g + ap[1] as u32 - sp[1] as u32;
-                sum_b = sum_b + ap[2] as u32 - sp[2] as u32;
-            }
-        }
-
-        // Row-major O(W*H) vertical sliding-window pass: buf_b -> buf_a
-        let (first_px, _) = buf_b[..row_bytes].as_chunks::<3>();
-        for (x, p) in first_px.iter().enumerate() {
-            col_r[x] = p[0] as u32 * r as u32;
-            col_g[x] = p[1] as u32 * r as u32;
-            col_b[x] = p[2] as u32 * r as u32;
-        }
-        let bottom_init = r.min(rh - 1);
-        for y in 0..=bottom_init {
-            let (row_px, _) = buf_b[y * row_bytes..(y + 1) * row_bytes].as_chunks::<3>();
-            for ((cr, cg), (cb, p)) in col_r
-                .iter_mut()
-                .zip(col_g.iter_mut())
-                .zip(col_b.iter_mut().zip(row_px.iter()))
-            {
-                *cr += p[0] as u32;
-                *cg += p[1] as u32;
-                *cb += p[2] as u32;
-            }
-        }
-        if bottom_init < r {
-            let pad = (r - bottom_init) as u32;
-            let (last_px, _) = buf_b[(rh - 1) * row_bytes..rh * row_bytes].as_chunks::<3>();
-            for ((cr, cg), (cb, p)) in col_r
-                .iter_mut()
-                .zip(col_g.iter_mut())
-                .zip(col_b.iter_mut().zip(last_px.iter()))
-            {
-                *cr += p[0] as u32 * pad;
-                *cg += p[1] as u32 * pad;
-                *cb += p[2] as u32 * pad;
+    for _ in 0..2 {
+        // Prime the first vertical window, repeating edge rows when it
+        // extends above or below the selection.
+        sums.fill([0; 3]);
+        for y in 0..=r.min(rh - 1) {
+            let row = &mut rows[slot(y)];
+            blur_row(&pixels[source(y)], row, r, win, recip);
+            let copies = if y == 0 {
+                r + 1
+            } else if y == rh - 1 {
+                r - y + 1
+            } else {
+                1
+            };
+            for (sum, &v) in sums.as_flattened_mut().iter_mut().zip(row.as_flattened()) {
+                *sum += v as u32 * copies as u32;
             }
         }
 
         for y in 0..rh {
-            let (dst_px, _) = buf_a[y * row_bytes..(y + 1) * row_bytes].as_chunks_mut::<3>();
-            for ((&cr, &cg), (&cb, d)) in col_r
-                .iter()
-                .zip(col_g.iter())
-                .zip(col_b.iter().zip(dst_px.iter_mut()))
-            {
-                d[0] = div_win(cr, win, recip);
-                d[1] = div_win(cg, win, recip);
-                d[2] = div_win(cb, win, recip);
-            }
-
-            if y + 1 < rh {
-                let sub_y = y.saturating_sub(r);
-                let add_y = (y + r + 1).min(rh - 1);
-                let (sub_px, _) = buf_b[sub_y * row_bytes..(sub_y + 1) * row_bytes].as_chunks::<3>();
-                let (add_px, _) = buf_b[add_y * row_bytes..(add_y + 1) * row_bytes].as_chunks::<3>();
-                for (((cr, cg), cb), (sp, ap)) in col_r
+            if y > 0 {
+                let next = y + r;
+                if next < rh {
+                    blur_row(&pixels[source(next)], &mut rows[slot(next)], r, win, recip);
+                }
+                let outgoing = rows[slot((y - 1).saturating_sub(r))].as_flattened();
+                let incoming = rows[slot(next.min(rh - 1))].as_flattened();
+                for ((sum, &old), &new) in sums
+                    .as_flattened_mut()
                     .iter_mut()
-                    .zip(col_g.iter_mut())
-                    .zip(col_b.iter_mut())
-                    .zip(sub_px.iter().zip(add_px.iter()))
+                    .zip(outgoing)
+                    .zip(incoming)
                 {
-                    *cr = *cr + ap[0] as u32 - sp[0] as u32;
-                    *cg = *cg + ap[1] as u32 - sp[1] as u32;
-                    *cb = *cb + ap[2] as u32 - sp[2] as u32;
+                    *sum = *sum + new as u32 - old as u32;
                 }
             }
-        }
-    }
 
-    let img_raw = img.as_mut();
-    for row in 0..rh {
-        let dst_start = (ry + row) * img_stride + rx * 4;
-        let src_start = row * row_bytes;
-        let (src_px, _) = buf_a[src_start..src_start + row_bytes].as_chunks::<3>();
-        let (dst_px, _) = img_raw[dst_start..dst_start + rw * 4].as_chunks_mut::<4>();
-        for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
-            *d = [s[0], s[1], s[2], 255];
+            // The horizontal copy of this row is already in the ring. No
+            // later horizontal filter in this pass needs the original pixels.
+            for (dst, &sum) in pixels[source(y)].iter_mut().zip(sums.iter()) {
+                let [red, green, blue] = sum.map(|s| div_win(s, win, recip));
+                *dst = [red, green, blue, 255];
+            }
         }
     }
 }
@@ -508,7 +444,10 @@ pub fn draw_vector_annotation(
                 return;
             }
             let paint = make_paint(*color);
-            let mut pb = PathBuilder::new();
+            // Move and final line use one point each; every interior
+            // sample adds a quadratic with a control point and endpoint.
+            let quads = points.len().saturating_sub(2);
+            let mut pb = PathBuilder::with_capacity(2 + quads, 2 + 2 * quads);
             let p0 = (points[0].0 - offset_x, points[0].1 - offset_y);
             pb.move_to(p0.0, p0.1);
             if points.len() == 1 {
@@ -538,7 +477,7 @@ pub fn draw_vector_annotation(
         }
         Annotation::Line { start, end, color, width } => {
             let paint = make_paint(*color);
-            let mut pb = PathBuilder::new();
+            let mut pb = PathBuilder::with_capacity(2, 2);
             pb.move_to(start.0 - offset_x, start.1 - offset_y);
             pb.line_to(end.0 - offset_x, end.1 - offset_y);
             if let Some(path) = pb.finish() {
@@ -572,7 +511,7 @@ pub fn draw_vector_annotation(
             let shaft_end_y = ey - uy * (head_len * 0.68);
 
             let paint = make_paint(*color);
-            let mut shaft_pb = PathBuilder::new();
+            let mut shaft_pb = PathBuilder::with_capacity(2, 2);
             shaft_pb.move_to(sx, sy);
             shaft_pb.line_to(shaft_end_x, shaft_end_y);
             if let Some(path) = shaft_pb.finish() {
@@ -589,7 +528,7 @@ pub fn draw_vector_annotation(
             let notch_x = ex - ux * (head_len * 0.78);
             let notch_y = ey - uy * (head_len * 0.78);
 
-            let mut head_pb = PathBuilder::new();
+            let mut head_pb = PathBuilder::with_capacity(5, 4);
             head_pb.move_to(ex, ey);
             head_pb.line_to(base_x + px * head_half_w, base_y + py * head_half_w);
             head_pb.line_to(notch_x, notch_y);
@@ -718,8 +657,70 @@ mod tests {
         }
     }
 
+    // Deliberately simple reference: four independent passes, no sliding
+    // sums, padding shortcuts, reciprocal multiplication or row reuse.
+    fn reference_blur(img: &mut RgbaImage, rect: PixelRect, radius: usize) {
+        let rect = rect.clamped_to(img.width() as i32, img.height() as i32);
+        if rect.w <= 1 || rect.h <= 1 {
+            return;
+        }
+        let r = radius.max(2) as i32;
+        for horizontal in [true, false, true, false] {
+            let src = img.clone();
+            for y in rect.y..rect.bottom() {
+                for x in rect.x..rect.right() {
+                    let mut sum = [0u32; 3];
+                    for i in -r..=r {
+                        let (sx, sy) = if horizontal {
+                            ((x + i).clamp(rect.x, rect.right() - 1), y)
+                        } else {
+                            (x, (y + i).clamp(rect.y, rect.bottom() - 1))
+                        };
+                        let pixel = src.get_pixel(sx as u32, sy as u32);
+                        for c in 0..3 {
+                            sum[c] += pixel[c] as u32;
+                        }
+                    }
+                    let [red, green, blue] = sum.map(|s| (s / (2 * r + 1) as u32) as u8);
+                    img.put_pixel(x as u32, y as u32, Rgba([red, green, blue, 255]));
+                }
+            }
+        }
+    }
+
     #[test]
-    fn blur_scratch_release_drops_capacity() {
+    fn rolling_blur_matches_reference_including_edges_and_alpha() {
+        let mut scratch = BlurScratch::default();
+        let src = RgbaImage::from_fn(29, 53, |x, y| {
+            Rgba([
+                (x * 107 + y * 19) as u8,
+                (x * y * 7) as u8,
+                (x ^ (y * 47)) as u8,
+                (x + y * 11) as u8,
+            ])
+        });
+        for (x, y, w, h, radius) in [
+            (0, 0, 29, 53, 0), // minimum radius and repeated wraparound
+            (3, 1, 21, 47, 8),
+            (-3, -4, 25, 48, 13),
+            (2, 8, 40, 58, 18),
+            (8, 4, 2, 3, 2),    // radius equal to the last row index
+            (4, 5, 3, 2, 2048), // larger than both dimensions, integer division
+            (5, 6, 1, 4, 8),
+            (0, 0, 2, 1, 8),
+            (30, 11, 4, 5, 8),
+        ] {
+            let rect = PixelRect { x, y, w, h };
+            let mut expected = src.clone();
+            let mut actual = src.clone();
+            reference_blur(&mut expected, rect, radius);
+            apply_privacy_blur_with_scratch(&mut actual, rect, radius, &mut scratch);
+            assert_eq!(actual, expected, "rect={rect:?}, radius={radius}");
+        }
+    }
+
+    #[test]
+    fn blur_scratch_is_window_bounded_and_releasable() {
         let mut scratch = BlurScratch::default();
         let mut img = RgbaImage::from_pixel(32, 32, Rgba([10, 20, 30, 255]));
         apply_privacy_blur_with_scratch(
@@ -728,12 +729,10 @@ mod tests {
             4,
             &mut scratch,
         );
-        assert!(scratch.buf_a.capacity() > 0);
+        assert_eq!(scratch.rows.len(), 32 * (2 * 4 + 2));
+        assert_eq!(scratch.sums.len(), 32);
         scratch.release();
-        assert_eq!(scratch.buf_a.capacity(), 0);
-        assert_eq!(scratch.buf_b.capacity(), 0);
-        assert_eq!(scratch.col_r.capacity(), 0);
-        assert_eq!(scratch.col_g.capacity(), 0);
-        assert_eq!(scratch.col_b.capacity(), 0);
+        assert_eq!(scratch.rows.capacity(), 0);
+        assert_eq!(scratch.sums.capacity(), 0);
     }
 }

@@ -6,10 +6,8 @@ fn main() {
         let mut res = tauri_winres::WindowsResource::new();
         res.set_icon("assets/icon.ico");
         res.set("ProductName", "FineShot");
-        res.set(
-            "FileDescription",
-            "Ultra-lightweight native Rust screenshotting and annotation utility",
-        );
+        // Windows uses the executable's description as the friendly process name.
+        res.set("FileDescription", "FineShot");
         res.compile().expect("failed to compile Windows resources");
     }
 }

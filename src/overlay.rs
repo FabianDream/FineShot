@@ -114,6 +114,7 @@ struct MonitorWindow {
     needs_full_redraw: bool,
     last_rendered_size: (u32, u32),
     current_cursor: CursorIcon,
+    selection_frame_interval: Duration,
 }
 
 /// Interactive per-monitor borderless overlay powered by `winit`, `softbuffer`, and `tiny-skia`.
@@ -139,6 +140,8 @@ pub struct OverlaySession {
     commit_gen: u64,
     cached_commit: Option<(u64, PixelRect, RgbaImage)>,
     live_scratch: Option<RgbaImage>,
+    // Whether the preview matches the latest input, not whether its storage is reusable.
+    // A release between cursor movement and repaint must never commit stale pixels.
     live_scratch_valid: bool,
     blur_scratch: BlurScratch,
     cached_toolbar: Option<CachedToolbar>,
@@ -147,6 +150,7 @@ pub struct OverlaySession {
     cached_hint: Option<Pixmap>,
     toolbar_rect: Option<PixelRect>,
     prev_selection: Option<PixelRect>,
+    prev_had_annotations: bool,
     prev_badge_rect: Option<PixelRect>,
     prev_hint_rect: Option<PixelRect>,
     prev_active_dirty: Option<PixelRect>,
@@ -156,6 +160,7 @@ pub struct OverlaySession {
     needs_scene_damage: bool,
     pending_render_cycle: bool,
     last_render: Instant,
+    selection_frame_interval: Duration,
     redraw_pending: bool,
     hover_hit: Option<ToolbarHit>,
     exporting_dialog: bool,
@@ -222,6 +227,9 @@ impl OverlaySession {
                 .resize(surf_w, surf_h)
                 .map_err(|e| format!("Failed to resize softbuffer surface: {e}"))?;
 
+            let selection_frame_interval = selection_frame_interval(
+                window.current_monitor().and_then(|m| m.refresh_rate_millihertz()),
+            );
             windows.push(MonitorWindow {
                 window,
                 surface,
@@ -232,6 +240,7 @@ impl OverlaySession {
                 needs_full_redraw: true,
                 last_rendered_size: (0, 0),
                 current_cursor: CursorIcon::Crosshair,
+                selection_frame_interval,
             });
         }
 
@@ -268,6 +277,7 @@ impl OverlaySession {
             cached_hint: None,
             toolbar_rect: None,
             prev_selection: None,
+            prev_had_annotations: false,
             prev_badge_rect: None,
             prev_hint_rect: None,
             prev_active_dirty: None,
@@ -277,6 +287,7 @@ impl OverlaySession {
             needs_scene_damage: true,
             pending_render_cycle: false,
             last_render: Instant::now() - FRAME_INTERVAL,
+            selection_frame_interval: FRAME_INTERVAL,
             redraw_pending: false,
             hover_hit: None,
             exporting_dialog: false,
@@ -391,7 +402,7 @@ impl OverlaySession {
         if !self.redraw_pending {
             return None;
         }
-        let deadline = self.last_render + FRAME_INTERVAL;
+        let deadline = self.last_render + self.redraw_interval();
         if Instant::now() >= deadline {
             self.redraw_pending = false;
             self.pending_render_cycle = true;
@@ -431,8 +442,13 @@ impl OverlaySession {
         if scene_damage {
             self.needs_scene_damage = true;
         }
+        // The pending paint already uses the latest state. Repeated mouse
+        // events must not keep invalidating the same native window.
+        if self.pending_render_cycle {
+            return;
+        }
         let any_unpainted = self.windows.iter().any(|w| !w.has_painted_base);
-        if any_unpainted || self.last_render.elapsed() >= FRAME_INTERVAL {
+        if any_unpainted || self.last_render.elapsed() >= self.redraw_interval() {
             self.redraw_pending = false;
             self.pending_render_cycle = true;
             if let Some(first) = self.windows.first() {
@@ -440,6 +456,15 @@ impl OverlaySession {
             }
         } else {
             self.redraw_pending = true;
+        }
+    }
+
+    fn redraw_interval(&self) -> Duration {
+        match self.drag {
+            DragMode::NewSelection { .. }
+            | DragMode::MoveSelection { .. }
+            | DragMode::ResizeSelection { .. } => self.selection_frame_interval,
+            _ => FRAME_INTERVAL,
         }
     }
 
@@ -509,7 +534,9 @@ impl OverlaySession {
                 if self.exporting_dialog {
                     return OverlayAction::None;
                 }
-                let mon_bounds = self.windows[win_idx].bounds;
+                let window = &self.windows[win_idx];
+                let mon_bounds = window.bounds;
+                self.selection_frame_interval = window.selection_frame_interval;
                 let mx = (mon_bounds.x + position.x.round() as i32)
                     .clamp(0, self.capture.width as i32 - 1);
                 let my = (mon_bounds.y + position.y.round() as i32)
@@ -893,6 +920,8 @@ impl OverlaySession {
     }
 
     fn start_annotation(&mut self, x: f32, y: f32) {
+        // A new gesture replaces the prior dirty bounds, even if it interrupted a drag.
+        self.live_scratch = None;
         self.live_scratch_valid = false;
         let color = self.active_color;
         let width = STROKE_WIDTHS[self.thickness_idx];
@@ -1087,13 +1116,7 @@ impl OverlaySession {
                             color,
                             width,
                         );
-                        let pad = width.ceil() as i32 + 4;
-                        let seg_rect = PixelRect::from_points(
-                            p0.0.min(p1.0).floor() as i32 - pad,
-                            p0.1.min(p1.1).floor() as i32 - pad,
-                            p0.0.max(p1.0).ceil() as i32 + pad,
-                            p0.1.max(p1.1).ceil() as i32 + pad,
-                        );
+                        let seg_rect = stroke_bounds(p0, p1, width);
                         self.pending_pen_dirty =
                             union_rects(&[self.pending_pen_dirty, Some(seg_rect)]);
                     }
@@ -1297,10 +1320,12 @@ impl OverlaySession {
 
         let mut badge_rect: Option<PixelRect> = None;
         let mut hint_rect: Option<PixelRect> = None;
+        let mut badge_pixels_changed = false;
         if let Some(sel) = self.selection.filter(|s| s.w > 1 && s.h > 1) {
             let rebuild_badge =
                 !matches!(&self.cached_badge, Some((bw, bh, _)) if *bw == sel.w && *bh == sel.h);
             if rebuild_badge {
+                badge_pixels_changed = true;
                 build_dimension_badge_into(
                     &mut self.badge_text_buf,
                     &mut self.cached_badge,
@@ -1341,10 +1366,11 @@ impl OverlaySession {
             }
         } else if matches!(self.drag, DragMode::None) {
             if self.cached_hint.is_none() {
-                self.cached_hint = Some(build_hint_badge(
+                self.cached_hint = Some(build_text_badge(
                     "DRAG TO SELECT  |  ESC CANCEL",
                     self.font,
                     self.border_color,
+                    None,
                 ));
             }
             if let Some(hint) = &self.cached_hint {
@@ -1388,39 +1414,13 @@ impl OverlaySession {
                 }
                 if incremental_pen_rect.is_none() {
                     let base_committed = &self.cached_commit.as_ref().unwrap().2;
-                    let (bw, bh) = base_committed.dimensions();
-                    let mut need_full_copy = cache_rebuilt || !self.live_scratch_valid;
-                    let scratch = self.live_scratch.get_or_insert_with(|| {
-                        need_full_copy = true;
-                        RgbaImage::new(bw, bh)
-                    });
-                    if scratch.dimensions() != (bw, bh) {
-                        *scratch = RgbaImage::new(bw, bh);
-                        need_full_copy = true;
-                    }
-                    if need_full_copy {
-                        scratch.as_mut().copy_from_slice(base_committed.as_raw());
-                    } else if let Some(prev_dirty) = self.prev_active_dirty {
-                        let local_dirty = PixelRect {
-                            x: prev_dirty.x - sel.x,
-                            y: prev_dirty.y - sel.y,
-                            w: prev_dirty.w,
-                            h: prev_dirty.h,
-                        }
-                        .clamped_to(bw as i32, bh as i32);
-                        if local_dirty.w > 0 && local_dirty.h > 0 {
-                            let stride = bw as usize * 4;
-                            let row_bytes = local_dirty.w as usize * 4;
-                            let src_raw = base_committed.as_raw();
-                            let dst_raw = scratch.as_mut();
-                            let x_off = local_dirty.x as usize * 4;
-                            for row in local_dirty.y as usize..local_dirty.bottom() as usize {
-                                let start = row * stride + x_off;
-                                dst_raw[start..start + row_bytes]
-                                    .copy_from_slice(&src_raw[start..start + row_bytes]);
-                            }
-                        }
-                    }
+                    let scratch = self.live_scratch.get_or_insert_default();
+                    let dirty = if cache_rebuilt {
+                        None
+                    } else {
+                        self.prev_active_dirty
+                    };
+                    restore_preview(scratch, base_committed, sel, dirty);
                     apply_annotations_onto_with_scratch(
                         scratch,
                         sel.x as f32,
@@ -1436,7 +1436,12 @@ impl OverlaySession {
             self.pending_pen_dirty = None;
         }
 
-        let cur_active_dirty = self.stack.active.as_ref().map(annotation_bounds);
+        // Incremental rendering only appends segments to the same pen stroke.
+        // Accumulate their bounds rather than rescanning a growing point list.
+        let cur_active_dirty = match (self.prev_active_dirty, incremental_pen_rect) {
+            (Some(prev), Some(delta)) => union_rects(&[Some(prev), Some(delta)]),
+            _ => self.stack.active.as_ref().map(annotation_bounds),
+        };
 
         self.damage_rects.clear();
         if let Some(pen_rect) = incremental_pen_rect {
@@ -1463,64 +1468,14 @@ impl OverlaySession {
             let cur_sel = self.selection.filter(|s| s.w > 0 && s.h > 0);
             let prev_sel = self.prev_selection.filter(|s| s.w > 0 && s.h > 0);
 
-            match (prev_sel, cur_sel) {
-                (Some(ps), Some(cs)) if !has_annotations => {
-                    let outer_u =
-                        union_rects(&[Some(expand_rect(ps, 4)), Some(expand_rect(cs, 4))])
-                            .unwrap();
-                    if (outer_u.w as i64) * (outer_u.h as i64) < 80_000 {
-                        self.damage_rects.push(outer_u);
-                    } else {
-                        let kx0 = ps.x.max(cs.x) + 4;
-                        let ky0 = ps.y.max(cs.y) + 4;
-                        let kx1 = ps.right().min(cs.right()) - 4;
-                        let ky1 = ps.bottom().min(cs.bottom()) - 4;
-                        if kx0 < kx1 && ky0 < ky1 {
-                            if outer_u.y < ky0 {
-                                self.damage_rects.push(PixelRect {
-                                    x: outer_u.x,
-                                    y: outer_u.y,
-                                    w: outer_u.w,
-                                    h: ky0 - outer_u.y,
-                                });
-                            }
-                            if ky1 < outer_u.bottom() {
-                                self.damage_rects.push(PixelRect {
-                                    x: outer_u.x,
-                                    y: ky1,
-                                    w: outer_u.w,
-                                    h: outer_u.bottom() - ky1,
-                                });
-                            }
-                            if outer_u.x < kx0 {
-                                self.damage_rects.push(PixelRect {
-                                    x: outer_u.x,
-                                    y: ky0,
-                                    w: kx0 - outer_u.x,
-                                    h: ky1 - ky0,
-                                });
-                            }
-                            if kx1 < outer_u.right() {
-                                self.damage_rects.push(PixelRect {
-                                    x: kx1,
-                                    y: ky0,
-                                    w: outer_u.right() - kx1,
-                                    h: ky1 - ky0,
-                                });
-                            }
-                        } else {
-                            self.damage_rects.push(outer_u);
-                        }
-                    }
-                }
-                (ps, cs) => {
-                    if let Some(u) = union_rects(&[
-                        ps.map(|s| expand_rect(s, 4)),
-                        cs.map(|s| expand_rect(s, 4)),
-                    ]) {
-                        self.damage_rects.push(u);
-                    }
-                }
+            if !has_annotations && !self.prev_had_annotations {
+                add_selection_damage(&mut self.damage_rects, prev_sel, cur_sel);
+            } else if let Some(u) = union_rects(&[
+                prev_sel.map(|s| expand_rect(s, 4)),
+                cur_sel.map(|s| expand_rect(s, 4)),
+            ]) {
+                // Annotation movement and removal can change the overlap, too.
+                self.damage_rects.push(u);
             }
 
             if self.prev_badge_rect != badge_rect {
@@ -1530,9 +1485,7 @@ impl OverlaySession {
                 if let Some(r) = badge_rect {
                     self.damage_rects.push(r);
                 }
-            } else if let Some(br) = badge_rect
-                && self.damage_rects.iter().any(|d| d.intersects(br))
-            {
+            } else if badge_pixels_changed && let Some(br) = badge_rect {
                 self.damage_rects.push(br);
             }
 
@@ -1567,6 +1520,9 @@ impl OverlaySession {
             *r = r.clamped_to(total_w, total_h);
             r.w > 0 && r.h > 0
         });
+        if !has_annotations && !self.prev_had_annotations && self.prev_selection != self.selection {
+            merge_nearby_damage(&mut self.damage_rects);
+        }
 
         let ann_img_opt: Option<&RgbaImage> = if has_annotations {
             if self.stack.active.is_some() {
@@ -1691,6 +1647,7 @@ impl OverlaySession {
         }
 
         self.prev_selection = self.selection;
+        self.prev_had_annotations = has_annotations;
         self.prev_badge_rect = badge_rect;
         self.prev_hint_rect = hint_rect;
         self.prev_active_dirty = cur_active_dirty;
@@ -1902,6 +1859,180 @@ fn expand_rect(r: PixelRect, pad: i32) -> PixelRect {
     }
 }
 
+fn push_damage(damage: &mut Vec<PixelRect>, rect: PixelRect) {
+    if rect.w > 0 && rect.h > 0 {
+        damage.push(rect);
+    }
+}
+
+fn selection_frame_interval(refresh_millihertz: Option<u32>) -> Duration {
+    // Keep the old ceiling when there is no refresh data (or a 60 Hz/slow
+    // output), and bound drag work to 120 frames per second on fast displays.
+    let Some(refresh) = refresh_millihertz.filter(|&hz| hz > 60_000) else {
+        return FRAME_INTERVAL;
+    };
+    let nanos = 1_000_000_000_000_u64.div_ceil(u64::from(refresh.min(120_000)));
+    Duration::from_nanos(nanos).min(FRAME_INTERVAL)
+}
+
+/// Append the parts of a rectangle lying outside the intersection.
+fn rect_difference(damage: &mut Vec<PixelRect>, rect: PixelRect, intersection: PixelRect) {
+    let x0 = rect.x.max(intersection.x);
+    let x1 = rect.right().min(intersection.right());
+    let y0 = rect.y.max(intersection.y);
+    let y1 = rect.bottom().min(intersection.bottom());
+    if x0 >= x1 || y0 >= y1 {
+        damage.push(rect);
+        return;
+    }
+    for part in [
+        PixelRect { h: y0 - rect.y, ..rect },
+        PixelRect { y: y1, h: rect.bottom() - y1, ..rect },
+        PixelRect { x: rect.x, y: y0, w: x0 - rect.x, h: y1 - y0 },
+        PixelRect { x: x1, y: y0, w: rect.right() - x1, h: y1 - y0 },
+    ] {
+        push_damage(damage, part);
+    }
+}
+
+/// A frozen, unannotated desktop only changes where selection membership or
+/// selection chrome changes. Preserve the common interior and stationary edges.
+fn add_selection_damage(damage: &mut Vec<PixelRect>, previous: Option<PixelRect>, current: Option<PixelRect>) {
+    if previous == current {
+        return;
+    }
+    let (Some(previous), Some(current)) = (previous, current) else {
+        if let Some(rect) = previous.or(current) {
+            damage.push(expand_rect(rect, 4));
+        }
+        return;
+    };
+    if !expand_rect(previous, 4).intersects(expand_rect(current, 4)) {
+        damage.extend([expand_rect(previous, 4), expand_rect(current, 4)]);
+        return;
+    }
+
+    rect_difference(damage, previous, current);
+    rect_difference(damage, current, previous);
+
+    let handles = |rect: PixelRect| {
+        let l = rect.x;
+        let t = rect.y;
+        let r = rect.right() - 1;
+        let b = rect.bottom() - 1;
+        let x = l + (r - l) / 2;
+        let y = t + (b - t) / 2;
+        [(l, t), (x, t), (r, t), (r, y), (r, b), (x, b), (l, b), (l, y)]
+    };
+    for (old, new) in [(previous, current), (current, previous)] {
+        if old.w <= 1 || old.h <= 1 {
+            continue;
+        }
+        let other_has_chrome = new.w > 1 && new.h > 1;
+        if !other_has_chrome || old.x != new.x {
+            damage.push(PixelRect { w: 1, ..old });
+        }
+        if !other_has_chrome || old.right() != new.right() {
+            damage.push(PixelRect { x: old.right() - 1, w: 1, ..old });
+        }
+        if !other_has_chrome || old.y != new.y {
+            damage.push(PixelRect { h: 1, ..old });
+        }
+        if !other_has_chrome || old.bottom() != new.bottom() {
+            damage.push(PixelRect { y: old.bottom() - 1, h: 1, ..old });
+        }
+
+        for (x, y) in handles(old) {
+            // A stationary handle can appear or disappear when the selection
+            // starts or stops intersecting another monitor. Its local midpoint
+            // rounding can also extend one pixel beyond the global midpoint.
+            damage.push(PixelRect {
+                x: x - 3,
+                y: y - 3,
+                w: 8,
+                h: 8,
+            });
+        }
+    }
+}
+
+/// Keep native presents cheap without collapsing long, narrow damage into a
+/// frame-sized bounding box. A small amount of overdraw avoids many tiny blits.
+fn merge_nearby_damage(damage: &mut Vec<PixelRect>) {
+    let area = |r: PixelRect| i64::from(r.w) * i64::from(r.h);
+    const BLIT_OVERHEAD_PIXELS: i64 = 512;
+    let mut i = 0;
+    while i < damage.len() {
+        let mut j = i + 1;
+        while j < damage.len() {
+            let a = damage[i];
+            let b = damage[j];
+            let merged = union_rects(&[Some(a), Some(b)]).unwrap();
+            if area(merged) <= area(a) + area(b) + BLIT_OVERHEAD_PIXELS {
+                damage[i] = merged;
+                damage.swap_remove(j);
+                j = i + 1;
+            } else {
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Revert only the last painted preview. Until the base changes, all other
+/// pixels still match it, even after several cursor events between redraws.
+fn restore_preview(
+    scratch: &mut RgbaImage,
+    base: &RgbaImage,
+    sel: PixelRect,
+    previous: Option<PixelRect>,
+) {
+    let (w, h) = base.dimensions();
+    if scratch.dimensions() != (w, h) {
+        *scratch = base.clone();
+        return;
+    }
+    let Some(previous) = previous else {
+        scratch.as_mut().copy_from_slice(base.as_raw());
+        return;
+    };
+    let dirty = PixelRect {
+        x: previous.x - sel.x,
+        y: previous.y - sel.y,
+        ..previous
+    }
+    .clamped_to(w as i32, h as i32);
+    if dirty.w == 0 || dirty.h == 0 {
+        return;
+    }
+
+    let stride = w as usize * 4;
+    let row_bytes = dirty.w as usize * 4;
+    let x = dirty.x as usize * 4;
+    let src = base.as_raw();
+    let dst = scratch.as_mut();
+    if row_bytes == stride {
+        let rows = dirty.y as usize * stride..dirty.bottom() as usize * stride;
+        dst[rows.clone()].copy_from_slice(&src[rows]);
+    } else {
+        for y in dirty.y as usize..dirty.bottom() as usize {
+            let start = y * stride + x;
+            dst[start..start + row_bytes].copy_from_slice(&src[start..start + row_bytes]);
+        }
+    }
+}
+
+fn stroke_bounds(start: (f32, f32), end: (f32, f32), width: f32) -> PixelRect {
+    let pad = width.ceil() as i32 + 4;
+    PixelRect::from_points(
+        start.0.min(end.0).floor() as i32 - pad,
+        start.1.min(end.1).floor() as i32 - pad,
+        start.0.max(end.0).ceil() as i32 + pad,
+        start.1.max(end.1).ceil() as i32 + pad,
+    )
+}
+
 fn annotation_bounds(ann: &Annotation) -> PixelRect {
     match ann {
         Annotation::Pen { points, width, .. } => {
@@ -1915,23 +2046,11 @@ fn annotation_bounds(ann: &Annotation) -> PixelRect {
                 max_x = max_x.max(x);
                 max_y = max_y.max(y);
             }
-            let pad = (*width).ceil() as i32 + 4;
-            PixelRect::from_points(
-                min_x.floor() as i32 - pad,
-                min_y.floor() as i32 - pad,
-                max_x.ceil() as i32 + pad,
-                max_y.ceil() as i32 + pad,
-            )
+            stroke_bounds((min_x, min_y), (max_x, max_y), *width)
         }
         Annotation::Line { start, end, width, .. }
         | Annotation::Rect { start, end, width, .. } => {
-            let pad = (*width).ceil() as i32 + 4;
-            PixelRect::from_points(
-                start.0.min(end.0).floor() as i32 - pad,
-                start.1.min(end.1).floor() as i32 - pad,
-                start.0.max(end.0).ceil() as i32 + pad,
-                start.1.max(end.1).ceil() as i32 + pad,
-            )
+            stroke_bounds(*start, *end, *width)
         }
         Annotation::Arrow { start, end, width, .. } => {
             let pad = (*width * 4.0).ceil() as i32 + 12;
@@ -2218,22 +2337,36 @@ fn draw_selection_chrome_clipped(
     }
 }
 
-fn pill_text_dims(font: UiFont, text: &str) -> (u32, u32) {
+fn build_text_badge(
+    text: &str,
+    font: UiFont,
+    border_color: [u8; 3],
+    previous: Option<Pixmap>,
+) -> Pixmap {
+    // Reuse a single measurement for allocation and centring (a GDI call on Windows).
     let (tw, th) = measure_text(font, text, 2);
     let pad_x = 10;
     let pad_y = 6;
     let pw = (tw + pad_x * 2).max(32) as u32;
     let ph = (th + pad_y * 2).max(24) as u32;
-    (pw, ph)
-}
-
-fn paint_pill_text(pix: &mut Pixmap, font: UiFont, border_color: [u8; 3], text: &str) {
-    let pw = pix.width();
-    let ph = pix.height();
-    let (tw, th) = measure_text(font, text, 2);
-    draw_rounded_rect(pix, 0.5, 0.5, pw as f32 - 1.0, ph as f32 - 1.0, 6.0, [20, 22, 28, 225]);
+    let mut pix = match previous {
+        Some(mut prev) if prev.width() == pw && prev.height() == ph => {
+            prev.data_mut().fill(0);
+            prev
+        }
+        _ => Pixmap::new(pw, ph).unwrap(),
+    };
+    draw_rounded_rect(
+        &mut pix,
+        0.5,
+        0.5,
+        pw as f32 - 1.0,
+        ph as f32 - 1.0,
+        6.0,
+        [20, 22, 28, 225],
+    );
     stroke_rounded_rect(
-        pix,
+        &mut pix,
         0.5,
         0.5,
         pw as f32 - 1.0,
@@ -2243,7 +2376,7 @@ fn paint_pill_text(pix: &mut Pixmap, font: UiFont, border_color: [u8; 3], text: 
         1.0,
     );
     draw_text(
-        pix,
+        &mut pix,
         font,
         text,
         (pw as i32 - tw) / 2,
@@ -2251,6 +2384,7 @@ fn paint_pill_text(pix: &mut Pixmap, font: UiFont, border_color: [u8; 3], text: 
         2,
         [241, 245, 249, 255],
     );
+    pix
 }
 
 fn build_dimension_badge_into(
@@ -2263,23 +2397,9 @@ fn build_dimension_badge_into(
 ) {
     badge_text.clear();
     let _ = write!(badge_text, "{w} x {h} px");
-    let (pw, ph) = pill_text_dims(font, badge_text);
-    let mut pix = match cached_badge.take() {
-        Some((_, _, mut prev)) if prev.width() == pw && prev.height() == ph => {
-            prev.data_mut().fill(0);
-            prev
-        }
-        _ => Pixmap::new(pw, ph).unwrap(),
-    };
-    paint_pill_text(&mut pix, font, border_color, badge_text);
+    let previous = cached_badge.take().map(|(_, _, pix)| pix);
+    let pix = build_text_badge(badge_text, font, border_color, previous);
     *cached_badge = Some((w, h, pix));
-}
-
-fn build_hint_badge(text: &str, font: UiFont, border_color: [u8; 3]) -> Pixmap {
-    let (pw, ph) = pill_text_dims(font, text);
-    let mut pix = Pixmap::new(pw, ph).unwrap();
-    paint_pill_text(&mut pix, font, border_color, text);
-    pix
 }
 
 fn layout_toolbar(buttons: &mut Vec<ToolbarButton>) -> (u32, i32, i32, i32) {
@@ -2719,5 +2839,150 @@ fn draw_gear_icon(pix: &mut Pixmap, r: PixelRect, col: [u8; 4]) {
             2.0,
             false,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Rgba;
+
+    #[test]
+    fn selection_refresh_uses_display_rate_up_to_120_hz() {
+        for hz in [None, Some(0), Some(59_940), Some(60_000)] {
+            assert_eq!(selection_frame_interval(hz), FRAME_INTERVAL);
+        }
+        assert_eq!(
+            selection_frame_interval(Some(75_000)),
+            Duration::from_nanos(13_333_334)
+        );
+        for hz in [120_000, 144_000, 240_000] {
+            assert_eq!(
+                selection_frame_interval(Some(hz)),
+                Duration::from_nanos(8_333_334)
+            );
+        }
+    }
+
+    #[test]
+    fn unannotated_selection_damage_matches_full_frame_across_monitors() {
+        let frames = [
+            None,
+            Some(PixelRect::from_points(2, 7, 43, 38)),
+            Some(PixelRect::from_points(2, 7, 44, 39)),
+            Some(PixelRect::from_points(3, 8, 45, 40)),
+            Some(PixelRect::from_points(57, 18, 85, 40)),
+            Some(PixelRect::from_points(57, 18, 58, 40)),
+            None,
+        ];
+        for bounds in [
+            PixelRect::from_points(0, 0, 43, 51),
+            PixelRect::from_points(43, 3, 94, 54),
+        ] {
+            let w = bounds.w as usize;
+            let h = bounds.h as usize;
+            let monitor = CapturedMonitor {
+                screen_x: bounds.x,
+                screen_y: bounds.y,
+                bounds,
+                pixels_xrgb: (0..w * h)
+                    .map(|i| ((i as u32) * 265_193) & 0x00FF_FFFF)
+                    .collect(),
+            };
+            let full = PixelRect::from_points(0, 0, bounds.w, bounds.h);
+            let paint = |buf: &mut [u32], rect, selection| {
+                blit_local_damage(
+                    buf, w, &monitor, bounds, rect, selection, 0x00DF_1235,
+                    None, None, None, None, None, None, None, None, None,
+                );
+            };
+            let mut partial = vec![0; w * h];
+            let mut reference = partial.clone();
+            paint(&mut partial, full, frames[0]);
+            let mut damage = Vec::new();
+            for frame in frames.windows(2) {
+                damage.clear();
+                add_selection_damage(&mut damage, frame[0], frame[1]);
+                merge_nearby_damage(&mut damage);
+                for rect in &damage {
+                    let local = PixelRect { x: rect.x - bounds.x, y: rect.y - bounds.y, ..*rect }
+                        .clamped_to(bounds.w, bounds.h);
+                    if local.w > 0 && local.h > 0 {
+                        paint(&mut partial, local, frame[1]);
+                    }
+                }
+                paint(&mut reference, full, frame[1]);
+                assert_eq!(partial, reference, "selection frame {frame:?} on {bounds:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_small_selection_resize_does_not_repaint_the_full_box() {
+        let previous = PixelRect::from_points(42, 19, 322, 219);
+        let current = PixelRect::from_points(42, 19, 323, 220);
+        let mut damage = Vec::new();
+        add_selection_damage(&mut damage, Some(previous), Some(current));
+        merge_nearby_damage(&mut damage);
+        let affected: i32 = damage.iter().map(|rect| rect.w * rect.h).sum();
+        assert!(affected < 4_000, "{affected} pixels repainted");
+    }
+
+    #[test]
+    fn dirty_restore_matches_fresh_copy_for_dragged_shapes() {
+        let sel = PixelRect::from_points(500, 200, 660, 300);
+        let base = RgbaImage::from_fn(160, 100, |x, y| {
+            Rgba([x as u8, y as u8, (x ^ y) as u8, 255])
+        });
+        let mut scratch = RgbaImage::default();
+        let mut blur = BlurScratch::default();
+        restore_preview(&mut scratch, &base, sel, None);
+        assert_eq!(scratch, base);
+
+        let start = (573.0, 243.0);
+        let color = PALETTE[0].rgba;
+        for width in STROKE_WIDTHS {
+            for end in [start, (500.0, 200.0), (659.0, 299.0), (541.0, 279.0), (645.0, 218.0)] {
+                for ann in [
+                    Annotation::Line { start, end, color, width },
+                    Annotation::Rect { start, end, color, width },
+                    Annotation::Arrow { start, end, color, width },
+                    Annotation::Blur { start, end, radius: 8 },
+                ] {
+                    apply_annotations_onto_with_scratch(
+                        &mut scratch,
+                        sel.x as f32,
+                        sel.y as f32,
+                        &[],
+                        Some(&ann),
+                        &mut blur,
+                    );
+                    restore_preview(&mut scratch, &base, sel, Some(annotation_bounds(&ann)));
+                    assert!(scratch == base, "preview left stale pixels: {ann:?}");
+                }
+            }
+        }
+
+        // A changed base at the same size must replace even the untouched pixels.
+        scratch.as_mut().fill(0);
+        restore_preview(&mut scratch, &base, sel, None);
+        assert_eq!(scratch, base);
+    }
+
+    #[test]
+    fn incremental_pen_bounds_match_whole_stroke() {
+        let points = [(101.5, 99.0), (125.0, 62.5), (13.0, 92.0), (48.0, 131.25)];
+        for width in STROKE_WIDTHS {
+            let mut bounds = None;
+            for (i, pair) in points.windows(2).enumerate() {
+                bounds = union_rects(&[bounds, Some(stroke_bounds(pair[0], pair[1], width))]);
+                let whole = Annotation::Pen {
+                    points: points[..i + 2].to_vec(),
+                    color: PALETTE[0].rgba,
+                    width,
+                };
+                assert_eq!(bounds, Some(annotation_bounds(&whole)));
+            }
+        }
     }
 }

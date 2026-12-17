@@ -211,18 +211,23 @@ mod clipboard {
         }
     }
 
-    /// Copies a raw RGBA8 slice directly to the Windows clipboard (`PNG` + `CF_DIBV5`).
-    pub fn copy_rgba_to_clipboard(rgba: &[u8], w: u32, h: u32) -> Result<(), String> {
-        if w == 0 || h == 0 {
-            return Err("Cannot copy empty image".to_string());
-        }
-        let rgb24 = super::rgba_to_rgb24(rgba);
+    fn encode_png(rgb: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
         let mut png_bytes = Vec::new();
         PngEncoder::new_with_quality(&mut png_bytes, CompressionType::Fast, FilterType::Sub)
-            .write_image(&rgb24, w, h, ColorType::Rgb8.into())
+            .write_image(rgb, w, h, ColorType::Rgb8.into())
             .map_err(|e| format!("Clipboard PNG encode failed: {e}"))?;
-        drop(rgb24);
+        Ok(png_bytes)
+    }
 
+    /// Publish PNG first, then write the bottom-up BGRA bitmap directly to its
+    /// clipboard allocation. Keep the clipboard closed until encoding succeeds.
+    fn publish<const N: usize>(
+        png_bytes: Vec<u8>,
+        src: &[u8],
+        w: u32,
+        h: u32,
+        bgra: impl Fn([u8; N]) -> [u8; 4],
+    ) -> Result<(), String> {
         let _clip = ClipboardGuard::open()?;
         if let Some(png_fmt) = register_png_format() {
             set_clipboard_global(png_fmt, png_bytes.len(), |dst| {
@@ -233,32 +238,35 @@ mod clipboard {
 
         let hdr = make_dibv5_header(w, h);
         let hdr_size = size_of::<BITMAPV5HEADER>();
-        let row_bytes = (w as usize) * 4;
-        let total = hdr_size + row_bytes * (h as usize);
+        let width = w as usize;
+        let total = hdr_size + width * h as usize * 4;
         set_clipboard_global(CF_DIBV5, total, |dst| {
             write_dibv5_header(dst, &hdr);
-            let pix_dst = &mut dst[hdr_size..];
-            let rows_h = h as usize;
-            for y in 0..rows_h {
-                let src_row = &rgba[y * row_bytes..(y + 1) * row_bytes];
-                let dst_y = rows_h - 1 - y;
-                let dst_row = &mut pix_dst[dst_y * row_bytes..(dst_y + 1) * row_bytes];
-                let (src_px, _) = src_row.as_chunks::<4>();
-                let (dst_px, _) = dst_row.as_chunks_mut::<4>();
-                for (sp, dp) in src_px.iter().zip(dst_px.iter_mut()) {
-                    let argb = ((sp[3] as u32) << 24)
-                        | ((sp[0] as u32) << 16)
-                        | ((sp[1] as u32) << 8)
-                        | (sp[2] as u32);
-                    *dp = argb.to_le_bytes();
+            let (src_pixels, _) = src.as_chunks::<N>();
+            let (dst_pixels, _) = dst[hdr_size..].as_chunks_mut::<4>();
+            let rows = src_pixels.chunks_exact(width);
+            let bottom_up = dst_pixels.chunks_exact_mut(width).rev();
+            for (src_row, dst_row) in rows.zip(bottom_up) {
+                for (&pixel, out) in src_row.iter().zip(dst_row) {
+                    *out = bgra(pixel);
                 }
             }
         })
     }
 
-    /// Copies a capture region directly to the Windows clipboard without allocating an `RgbaImage`.
+    /// Copies a raw RGBA8 slice directly to the Windows clipboard (`PNG` + `CF_DIBV5`).
+    pub fn copy_rgba_to_clipboard(rgba: &[u8], w: u32, h: u32) -> Result<(), String> {
+        if w == 0 || h == 0 {
+            return Err("Cannot copy empty image".to_string());
+        }
+        let png = encode_png(&super::rgba_to_rgb24(rgba), w, h)?;
+        publish(png, rgba, w, h, |[r, g, b, a]| [b, g, r, a])
+    }
+
+    /// The raw bitmap is opaque, even in monitor gaps. Both formats can use
+    /// one RGB crop, so release every monitor buffer before encoding or waiting.
     pub fn copy_capture_region_to_clipboard(
-        capture: &VirtualCapture,
+        capture: VirtualCapture,
         sel: PixelRect,
     ) -> Result<(), String> {
         let sel = sel.clamped_to(capture.width as i32, capture.height as i32);
@@ -267,70 +275,11 @@ mod clipboard {
         }
         let w = sel.w as u32;
         let h = sel.h as u32;
-
-        let mut rgb24 = vec![0u8; (w as usize) * (h as usize) * 3];
-        capture.copy_rect_to_rgb24(sel, &mut rgb24);
-        let mut png_bytes = Vec::new();
-        PngEncoder::new_with_quality(&mut png_bytes, CompressionType::Fast, FilterType::Sub)
-            .write_image(&rgb24, w, h, ColorType::Rgb8.into())
-            .map_err(|e| format!("Clipboard PNG encode failed: {e}"))?;
-        drop(rgb24);
-
-        let _clip = ClipboardGuard::open()?;
-        if let Some(png_fmt) = register_png_format() {
-            set_clipboard_global(png_fmt, png_bytes.len(), |dst| {
-                dst.copy_from_slice(&png_bytes);
-            })?;
-        }
-        drop(png_bytes);
-
-        let hdr = make_dibv5_header(w, h);
-        let hdr_size = size_of::<BITMAPV5HEADER>();
-        let sw = w as usize;
-        let sh = h as usize;
-        let row_bytes = sw * 4;
-        let total = hdr_size + row_bytes * sh;
-
-        let covered_by_one = capture.monitors.iter().any(|m| {
-            sel.x >= m.bounds.x
-                && sel.y >= m.bounds.y
-                && sel.right() <= m.bounds.right()
-                && sel.bottom() <= m.bounds.bottom()
-        });
-
-        set_clipboard_global(CF_DIBV5, total, |dst| {
-            write_dibv5_header(dst, &hdr);
-            let pix_dst = &mut dst[hdr_size..];
-            if !covered_by_one {
-                let (dst_chunks, _) = pix_dst.as_chunks_mut::<4>();
-                dst_chunks.fill([0, 0, 0, 255]);
-            }
-
-            for mon in &capture.monitors {
-                let ix0 = sel.x.max(mon.bounds.x);
-                let iy0 = sel.y.max(mon.bounds.y);
-                let ix1 = sel.right().min(mon.bounds.right());
-                let iy1 = sel.bottom().min(mon.bounds.bottom());
-                if ix0 >= ix1 || iy0 >= iy1 {
-                    continue;
-                }
-                let mon_w = mon.bounds.w as usize;
-                let cw = (ix1 - ix0) as usize;
-                let src_x0 = (ix0 - mon.bounds.x) as usize;
-                let dst_x0 = (ix0 - sel.x) as usize;
-
-                for abs_y in iy0..iy1 {
-                    let src_y = (abs_y - mon.bounds.y) as usize;
-                    let dst_y = sh - 1 - (abs_y - sel.y) as usize;
-                    let src_row = &mon.pixels_xrgb[src_y * mon_w + src_x0..];
-                    let dst_row = &mut pix_dst[(dst_y * sw + dst_x0) * 4..];
-                    let (dst_chunks, _) = dst_row[..cw * 4].as_chunks_mut::<4>();
-                    for (&px, dp) in src_row.iter().zip(dst_chunks.iter_mut()) {
-                        *dp = (px | 0xFF00_0000).to_le_bytes();
-                    }
-                }
-            }
-        })
+        let mut rgb = vec![0u8; (w as usize) * (h as usize) * 3];
+        capture.copy_rect_to_rgb24(sel, &mut rgb);
+        drop(capture);
+        let png = encode_png(&rgb, w, h)?;
+        publish(png, &rgb, w, h, |[r, g, b]| [b, g, r, 255])
     }
 }
 
@@ -355,7 +304,7 @@ mod clipboard {
     }
 
     pub fn copy_capture_region_to_clipboard(
-        capture: &VirtualCapture,
+        capture: VirtualCapture,
         sel: PixelRect,
     ) -> Result<(), String> {
         let sel = sel.clamped_to(capture.width as i32, capture.height as i32);
@@ -365,6 +314,7 @@ mod clipboard {
         if sel.w > 0 && sel.h > 0 {
             capture.copy_rect_to_rgba(sel, &mut rgba);
         }
+        drop(capture);
         copy_rgba_to_clipboard(&rgba, w, h)
     }
 }
@@ -449,16 +399,7 @@ pub fn save_payload_to_path(
     let mut writer = BufWriter::with_capacity(64 * 1024, file);
 
     if format == SaveFormat::Gif {
-        match payload {
-            SavePayload::Rgba { data, w, h } => {
-                encode_gif(&mut writer, &data, w, h)?;
-            }
-            SavePayload::Rgb24 { data, w, h } => {
-                let rgba = rgb24_to_rgba(&data);
-                encode_gif(&mut writer, &rgba, w, h)?;
-            }
-        }
-        return Ok(());
+        return encode_gif_payload(&mut writer, payload);
     }
 
     let (rgb_buf, w, h) = match payload {
@@ -474,38 +415,35 @@ pub fn save_payload_to_path(
 fn compact_rgba_to_rgb24_in_place(buf: &mut Vec<u8>) {
     let pixels = buf.len() / 4;
     for i in 0..pixels {
+        // Source and destination overlap for the first pixels. Always compact forwards.
         let src = i * 4;
-        let dst = i * 3;
-        buf[dst] = buf[src];
-        buf[dst + 1] = buf[src + 1];
-        buf[dst + 2] = buf[src + 2];
+        buf.copy_within(src..src + 3, i * 3);
     }
     buf.truncate(pixels * 3);
 }
 
 fn rgba_to_rgb24(rgba: &[u8]) -> Vec<u8> {
-    let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
     let (chunks, _) = rgba.as_chunks::<4>();
-    for px in chunks {
-        rgb.extend_from_slice(&[px[0], px[1], px[2]]);
-    }
-    rgb
+    chunks
+        .iter()
+        .map(|&[r, g, b, _]| [r, g, b])
+        .collect::<Vec<_>>()
+        .into_flattened()
 }
 
-fn rgb24_to_rgba(rgb: &[u8]) -> Vec<u8> {
-    let mut rgba = Vec::with_capacity((rgb.len() / 3) * 4);
-    let (chunks, _) = rgb.as_chunks::<3>();
-    for px in chunks {
-        rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
-    }
-    rgba
-}
-
-fn encode_gif<W: std::io::Write>(writer: &mut W, rgba: &[u8], w: u32, h: u32) -> Result<(), String> {
+fn encode_gif_payload<W: std::io::Write>(writer: &mut W, payload: SavePayload) -> Result<(), String> {
     let mut encoder = GifEncoder::new(writer);
-    encoder
-        .encode(rgba, w, h, ColorType::Rgba8.into())
-        .map_err(|e| format!("GIF encoding failed: {e}"))
+    match payload {
+        // The slice API clones RGBA before quantisation. Give it the existing owned
+        // frame instead, preserving transparency and the default zero frame delay.
+        SavePayload::Rgba { data, w, h } => {
+            let rgba = RgbaImage::from_raw(w, h, data)
+                .ok_or_else(|| "GIF encoding failed: invalid RGBA dimensions".to_string())?;
+            encoder.encode_frame(image::Frame::new(rgba))
+        }
+        SavePayload::Rgb24 { data, w, h } => encoder.encode(&data, w, h, ColorType::Rgb8.into()),
+    }
+    .map_err(|e| format!("GIF encoding failed: {e}"))
 }
 
 fn encode_rgb24_format<W: std::io::Write + std::io::Seek>(
@@ -579,15 +517,9 @@ fn save_raw_to_path(
     let mut writer = BufWriter::with_capacity(64 * 1024, file);
 
     if format == SaveFormat::Gif {
-        let owned_rgba;
-        let rgba_slice = match color_type {
-            ColorType::Rgba8 => raw,
-            _ => {
-                owned_rgba = rgb24_to_rgba(raw);
-                &owned_rgba
-            }
-        };
-        return encode_gif(&mut writer, rgba_slice, w, h);
+        return GifEncoder::new(&mut writer)
+            .encode(raw, w, h, color_type.into())
+            .map_err(|e| format!("GIF encoding failed: {e}"));
     }
 
     // All opaque screenshot formats strip alpha -> Rgb8 to cut encode CPU & file size by ~20%.
@@ -692,6 +624,37 @@ mod tests {
         let expected = rgba_to_rgb24(&rgba);
         compact_rgba_to_rgb24_in_place(&mut rgba);
         assert_eq!(rgba, expected);
+    }
+
+    #[test]
+    fn gif_payloads_match_original_rgba_encoder() {
+        fn reference(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            GifEncoder::new(&mut bytes)
+                .encode(rgba, w, h, ColorType::Rgba8.into())
+                .unwrap();
+            bytes
+        }
+
+        let (w, h) = (17, 17);
+        let mut rgba = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                rgba.extend_from_slice(&[(x * 13) as u8, (y * 7) as u8, (x + y) as u8, 255]);
+            }
+        }
+        // Exercise both the >256 colour quantiser and GIF transparency.
+        let mut bytes = Vec::new();
+        let rgb = SavePayload::Rgb24 { data: rgba_to_rgb24(&rgba), w, h };
+        encode_gif_payload(&mut bytes, rgb).unwrap();
+        assert_eq!(bytes, reference(&rgba, w, h));
+
+        bytes.clear();
+        rgba[3] = 0;
+        rgba[7] = 120;
+        let expected = reference(&rgba, w, h);
+        encode_gif_payload(&mut bytes, SavePayload::Rgba { data: rgba, w, h }).unwrap();
+        assert_eq!(bytes, expected);
     }
 
     #[test]

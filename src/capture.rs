@@ -46,41 +46,31 @@ impl VirtualCapture {
     /// Copies pixels inside `sel` (unified virtual-desktop coordinates) into a tightly packed
     /// `[R, G, B, 255]` `RgbaImage` buffer of size `sel.w * sel.h`.
     pub fn copy_rect_to_rgba(&self, sel: PixelRect, dst_rgba: &mut [u8]) {
-        let sw = sel.w as usize;
-        for mon in &self.monitors {
-            let ix0 = sel.x.max(mon.bounds.x);
-            let iy0 = sel.y.max(mon.bounds.y);
-            let ix1 = sel.right().min(mon.bounds.right());
-            let iy1 = sel.bottom().min(mon.bounds.bottom());
-            if ix0 >= ix1 || iy0 >= iy1 {
-                continue;
-            }
-
-            let mon_w = mon.bounds.w as usize;
-            let cw = (ix1 - ix0) as usize;
-            let src_x0 = (ix0 - mon.bounds.x) as usize;
-            let dst_x0 = (ix0 - sel.x) as usize;
-
-            for abs_y in iy0..iy1 {
-                let src_y = (abs_y - mon.bounds.y) as usize;
-                let dst_y = (abs_y - sel.y) as usize;
-                let src_row = &mon.pixels_xrgb[src_y * mon_w + src_x0..];
-                let dst_row = &mut dst_rgba[(dst_y * sw + dst_x0) * 4..];
-                let (dst_chunks, _) = dst_row[..cw * 4].as_chunks_mut::<4>();
-                for (&px, dp) in src_row.iter().zip(dst_chunks.iter_mut()) {
-                    dp[0] = ((px >> 16) & 0xFF) as u8;
-                    dp[1] = ((px >> 8) & 0xFF) as u8;
-                    dp[2] = (px & 0xFF) as u8;
-                    dp[3] = 255;
-                }
-            }
-        }
+        self.copy_rect(sel, dst_rgba, |px| {
+            let [_, r, g, b] = px.to_be_bytes();
+            [r, g, b, 255]
+        });
     }
 
     /// Copies pixels inside `sel` (unified virtual-desktop coordinates) directly into a tightly
     /// packed `[R, G, B]` buffer of size `sel.w * sel.h * 3` without an RGBA intermediate.
     pub fn copy_rect_to_rgb24(&self, sel: PixelRect, dst_rgb: &mut [u8]) {
+        self.copy_rect(sel, dst_rgb, |px| {
+            let [_, r, g, b] = px.to_be_bytes();
+            [r, g, b]
+        });
+    }
+
+    /// Preserve destination pixels in monitor gaps and let later monitors win overlaps.
+    /// The pixel width and conversion are specialised at compile time.
+    fn copy_rect<const N: usize>(
+        &self,
+        sel: PixelRect,
+        dst: &mut [u8],
+        convert: impl Fn(u32) -> [u8; N],
+    ) {
         let sw = sel.w as usize;
+        let (pixels, _) = dst.as_chunks_mut::<N>();
         for mon in &self.monitors {
             let ix0 = sel.x.max(mon.bounds.x);
             let iy0 = sel.y.max(mon.bounds.y);
@@ -99,12 +89,10 @@ impl VirtualCapture {
                 let src_y = (abs_y - mon.bounds.y) as usize;
                 let dst_y = (abs_y - sel.y) as usize;
                 let src_row = &mon.pixels_xrgb[src_y * mon_w + src_x0..];
-                let dst_row = &mut dst_rgb[(dst_y * sw + dst_x0) * 3..];
-                let (dst_chunks, _) = dst_row[..cw * 3].as_chunks_mut::<3>();
-                for (&px, dp) in src_row.iter().zip(dst_chunks.iter_mut()) {
-                    dp[0] = ((px >> 16) & 0xFF) as u8;
-                    dp[1] = ((px >> 8) & 0xFF) as u8;
-                    dp[2] = (px & 0xFF) as u8;
+                let start = dst_y * sw + dst_x0;
+                let dst_row = &mut pixels[start..start + cw];
+                for (&px, dp) in src_row.iter().zip(dst_row) {
+                    *dp = convert(px);
                 }
             }
         }
@@ -621,11 +609,11 @@ mod platform {
             let w = image.width().max(1);
             let h = image.height().max(1);
             let raw = image.into_raw();
-            let mut pixels_xrgb = Vec::with_capacity((w as usize) * (h as usize));
             let (px_chunks, _) = raw.as_chunks::<4>();
-            for px in px_chunks {
-                pixels_xrgb.push(((px[0] as u32) << 16) | ((px[1] as u32) << 8) | (px[2] as u32));
-            }
+            let pixels_xrgb = px_chunks
+                .iter()
+                .map(|&[r, g, b, _]| u32::from_be_bytes([0, r, g, b]))
+                .collect();
 
             monitors.push(CapturedMonitor {
                 screen_x: meta.x,
@@ -703,6 +691,33 @@ mod tests {
         assert_eq!(cap.sample_rgb(1, 1), Some([10, 20, 30]));
         assert_eq!(cap.sample_rgb(5, 2), Some([200, 150, 100]));
         assert_eq!(cap.sample_rgb(4, 0), None);
+    }
+
+    #[test]
+    fn copy_rect_preserves_gaps_and_ignores_xrgb_high_bytes_on_overlapping_monitors() {
+        let left = CapturedMonitor {
+            screen_x: -2,
+            screen_y: 0,
+            bounds: PixelRect { x: 0, y: 0, w: 3, h: 2 },
+            pixels_xrgb: vec![0xFF00_0000, 0x1001_0203, 0x0405_0607, 0, 0x8008_090A, 0x7F0B_0C0D],
+        };
+        let right = CapturedMonitor {
+            screen_x: 0,
+            screen_y: 1,
+            bounds: PixelRect { x: 2, y: 1, w: 2, h: 1 },
+            pixels_xrgb: vec![0xFF11_1213, 0x4014_1516],
+        };
+        let cap = VirtualCapture { width: 4, height: 2, monitors: vec![left, right] };
+        let sel = PixelRect { x: 1, y: 0, w: 3, h: 2 };
+        let mut rgb = [99; 18];
+        let mut rgba = [99; 24];
+        cap.copy_rect_to_rgb24(sel, &mut rgb);
+        cap.copy_rect_to_rgba(sel, &mut rgba);
+        assert_eq!(rgb, [1, 2, 3, 5, 6, 7, 99, 99, 99, 8, 9, 10, 17, 18, 19, 20, 21, 22]);
+        assert_eq!(rgba, [
+            1, 2, 3, 255, 5, 6, 7, 255, 99, 99, 99, 99,
+            8, 9, 10, 255, 17, 18, 19, 255, 20, 21, 22, 255,
+        ]);
     }
 
     #[cfg(target_os = "windows")]

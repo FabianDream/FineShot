@@ -69,6 +69,36 @@ struct HitItem {
     hit: SettingsHit,
 }
 
+// Hover and picker repaints greatly outnumber shortcut changes. Cache only the
+// current binding, not the transient keyboard state while recording.
+#[derive(Default)]
+struct HotkeyLabel {
+    binding: String,
+    text: String,
+}
+
+impl HotkeyLabel {
+    fn display(&mut self, config: &AppConfig, recording: bool, mods: ModifiersState) -> &str {
+        if recording {
+            return match (mods.control_key(), mods.shift_key(), mods.alt_key()) {
+                (false, false, false) => "Press any key...",
+                (true, false, false) => "Ctrl + ...",
+                (false, true, false) => "Shift + ...",
+                (false, false, true) => "Alt + ...",
+                (true, true, false) => "Ctrl + Shift + ...",
+                (true, false, true) => "Ctrl + Alt + ...",
+                (false, true, true) => "Shift + Alt + ...",
+                (true, true, true) => "Ctrl + Shift + Alt + ...",
+            };
+        }
+        if self.text.is_empty() || self.binding != config.hotkey {
+            self.binding.clone_from(&config.hotkey);
+            self.text = format_hotkey_label(config.parsed_hotkey());
+        }
+        &self.text
+    }
+}
+
 /// Lightweight native Settings window rendered via `softbuffer` + `tiny-skia`.
 pub struct SettingsWindow {
     window: Arc<Window>,
@@ -76,11 +106,13 @@ pub struct SettingsWindow {
     recording: bool,
     editing_hex: bool,
     hex_select_all: bool,
+    // A draft only while editing. Outside the field we draw the live config colour.
     hex_input: String,
     picker_open: bool,
     color_picker: ColorPickerState,
     picker_hover: PickerHover,
     modifiers: ModifiersState,
+    hotkey_label: HotkeyLabel,
     autostart: bool,
     mouse_logical: (i32, i32),
     hover: Option<SettingsHit>,
@@ -96,6 +128,18 @@ pub struct SettingsWindow {
 
 fn hex_digits_from_rgb(rgb: [u8; 3]) -> String {
     format!("{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])
+}
+
+fn preview_picker_drag(picker: &mut ColorPickerState, x: i32, y: i32) -> SettingsAction {
+    // Many physical mouse positions map to the same clamped slider position.
+    // Compare HSV, not RGB: the hue thumb still moves when the colour is black.
+    let before = (picker.hue, picker.sat, picker.val);
+    match picker.handle_move(x, y) {
+        Some(rgb) if (picker.hue, picker.sat, picker.val) != before => {
+            SettingsAction::PreviewBorderColor(rgb)
+        }
+        _ => SettingsAction::None,
+    }
 }
 
 impl SettingsWindow {
@@ -157,11 +201,12 @@ impl SettingsWindow {
             recording: false,
             editing_hex: false,
             hex_select_all: false,
-            hex_input: hex_digits_from_rgb(config.border_color),
+            hex_input: String::new(),
             picker_open: false,
             color_picker: ColorPickerState::from_rgb(config.border_color),
             picker_hover: PickerHover::None,
             modifiers: ModifiersState::empty(),
+            hotkey_label: HotkeyLabel::default(),
             autostart,
             mouse_logical: (0, 0),
             hover: None,
@@ -238,14 +283,12 @@ impl SettingsWindow {
                 self.mouse_logical = (lx, ly);
 
                 if self.color_picker.drag != PickerDrag::None {
-                    if let Some(rgb) = self.color_picker.handle_move(lx - PICKER_X, ly - PICKER_Y)
-                    {
-                        self.hex_input = hex_digits_from_rgb(rgb);
-                        self.ui_dirty = true;
-                        self.window.request_redraw();
-                        return SettingsAction::PreviewBorderColor(rgb);
-                    }
-                    return SettingsAction::None;
+                    // The action handler updates the config and requests the repaint.
+                    return preview_picker_drag(
+                        &mut self.color_picker,
+                        lx - PICKER_X,
+                        ly - PICKER_Y,
+                    );
                 }
 
                 if self.picker_open && PICKER_RECT.contains(lx, ly) {
@@ -317,12 +360,9 @@ impl SettingsWindow {
                         .handle_press(lx - PICKER_X, ly - PICKER_Y, false)
                     {
                         PickerClick::ColorChanged(rgb) => {
-                            self.hex_input = hex_digits_from_rgb(rgb);
-                            self.ui_dirty = true;
-                            self.window.request_redraw();
                             return SettingsAction::PreviewBorderColor(rgb);
                         }
-                        PickerClick::Done => {
+                        PickerClick::Done | PickerClick::Outside => {
                             self.picker_open = false;
                             self.picker_hover = PickerHover::None;
                             self.ui_dirty = true;
@@ -331,13 +371,6 @@ impl SettingsWindow {
                         }
                         PickerClick::Inside | PickerClick::Eyedropper => {
                             return SettingsAction::None;
-                        }
-                        PickerClick::Outside => {
-                            self.picker_open = false;
-                            self.picker_hover = PickerHover::None;
-                            self.ui_dirty = true;
-                            self.window.request_redraw();
-                            return SettingsAction::SelectBorderColor(config.border_color);
                         }
                     }
                 }
@@ -381,7 +414,6 @@ impl SettingsWindow {
                         self.hex_select_all = false;
                         self.recording = false;
                         let rgb = BORDER_COLOR_PRESETS[idx].rgb;
-                        self.hex_input = hex_digits_from_rgb(rgb);
                         self.color_picker.sync_from_rgb(rgb);
                         self.ui_dirty = true;
                         SettingsAction::SelectBorderColor(rgb)
@@ -441,11 +473,9 @@ impl SettingsWindow {
                             self.hex_select_all = false;
                             self.ui_dirty = true;
                             if let Some(rgb) = parse_hex_rgb(&self.hex_input) {
-                                self.hex_input = hex_digits_from_rgb(rgb);
                                 self.color_picker.sync_from_rgb(rgb);
                                 return SettingsAction::SelectBorderColor(rgb);
                             }
-                            self.hex_input = hex_digits_from_rgb(config.border_color);
                             self.window.request_redraw();
                         }
                         SettingsAction::None
@@ -471,7 +501,6 @@ impl SettingsWindow {
                     if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
                         self.editing_hex = false;
                         self.hex_select_all = false;
-                        self.hex_input = hex_digits_from_rgb(config.border_color);
                         self.ui_dirty = true;
                         self.window.request_redraw();
                         return SettingsAction::None;
@@ -480,7 +509,6 @@ impl SettingsWindow {
                         if let Some(rgb) = parse_hex_rgb(&self.hex_input) {
                             self.editing_hex = false;
                             self.hex_select_all = false;
-                            self.hex_input = hex_digits_from_rgb(rgb);
                             self.color_picker.sync_from_rgb(rgb);
                             self.ui_dirty = true;
                             return SettingsAction::SelectBorderColor(rgb);
@@ -580,7 +608,8 @@ impl SettingsWindow {
                 self.editing_hex,
                 self.hex_select_all,
                 &self.hex_input,
-                &self.modifiers,
+                self.hotkey_label
+                    .display(config, self.recording, self.modifiers),
                 self.autostart,
                 self.hover,
                 self.picker_open,
@@ -642,7 +671,7 @@ fn paint_settings_ui(
     editing_hex: bool,
     hex_select_all: bool,
     hex_input: &str,
-    modifiers: &ModifiersState,
+    hotkey_text: &str,
     autostart: bool,
     hover: Option<SettingsHit>,
     picker_open: bool,
@@ -724,35 +753,16 @@ fn paint_settings_ui(
         1.5,
     );
 
-    let hotkey_text = if recording {
-        let mut prefix = Vec::new();
-        if modifiers.control_key() {
-            prefix.push("Ctrl");
-        }
-        if modifiers.shift_key() {
-            prefix.push("Shift");
-        }
-        if modifiers.alt_key() {
-            prefix.push("Alt");
-        }
-        if prefix.is_empty() {
-            "Press any key...".to_string()
-        } else {
-            format!("{} + ...", prefix.join(" + "))
-        }
-    } else {
-        format_hotkey_label(config.parsed_hotkey())
-    };
     let text_col = if recording {
         [56, 189, 248, 255]
     } else {
         [248, 250, 252, 255]
     };
-    let (_, hth) = measure_text(font, &hotkey_text, 2);
+    let (_, hth) = measure_text(font, hotkey_text, 2);
     draw_text(
         pix,
         font,
-        &hotkey_text,
+        hotkey_text,
         INNER_X + 12,
         box_rect.y + (box_rect.h - hth) / 2,
         2,
@@ -1317,6 +1327,50 @@ fn draw_button(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picker_drag_skips_only_stationary_markers() {
+        let mut picker = ColorPickerState::from_rgb([0, 0, 0]);
+        picker.drag = PickerDrag::Hue;
+        assert!(matches!(
+            preview_picker_drag(&mut picker, 0, PICKER_H),
+            SettingsAction::PreviewBorderColor([0, 0, 0])
+        ));
+        assert!(matches!(
+            preview_picker_drag(&mut picker, 30, PICKER_H + 5),
+            SettingsAction::None
+        ));
+        picker.drag = PickerDrag::Sv;
+        assert!(matches!(
+            preview_picker_drag(&mut picker, PICKER_W, PICKER_H),
+            SettingsAction::PreviewBorderColor([0, 0, 0])
+        ));
+        assert!(matches!(
+            preview_picker_drag(&mut picker, PICKER_W + 5, PICKER_H),
+            SettingsAction::None
+        ));
+        assert!(picker.handle_release());
+    }
+
+    #[test]
+    fn shortcut_label_tracks_recording_binding_changes_and_fallback() {
+        let mut config = AppConfig::default();
+        let mut label = HotkeyLabel::default();
+        let none = ModifiersState::empty();
+        let chord = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        assert_eq!(label.display(&config, false, chord), "PrintScreen");
+        assert_eq!(label.display(&config, true, none), "Press any key...");
+        assert_eq!(label.display(&config, true, chord), "Ctrl + Shift + ...");
+        config.hotkey = "control+shift+KeyS".into();
+        assert_eq!(label.display(&config, false, none), "Ctrl + Shift + S");
+        assert_eq!(
+            label.display(&config, true, ModifiersState::ALT),
+            "Alt + ..."
+        );
+        assert_eq!(label.display(&config, false, none), "Ctrl + Shift + S");
+        config.hotkey.clear();
+        assert_eq!(label.display(&config, false, none), "PrintScreen");
+    }
 
     #[test]
     fn settings_text_fits_layout_across_all_fonts() {

@@ -13,6 +13,8 @@ mod updater;
 
 use std::sync::Arc;
 
+use std::time::{Duration, Instant};
+
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
@@ -69,6 +71,58 @@ struct App {
     hotkey_error: Option<String>,
     update_status: updater::UpdateStatus,
     startup_update_checked: bool,
+    updates_running: usize,
+    exports_running: usize,
+    idle_reclaim: IdleReclaim,
+}
+
+/// Let fast consecutive captures reuse hot code and data. Trim at most once
+/// after a quiet tray period, never while the user is selecting or exporting.
+#[derive(Default)]
+struct IdleReclaim {
+    requested: bool,
+    quiet_since: Option<Instant>,
+    last_trim: Option<Instant>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReclaimDecision {
+    Wait,
+    WaitUntil(Instant),
+    Trim,
+}
+
+impl IdleReclaim {
+    const QUIET_FOR: Duration = Duration::from_secs(5);
+    const MIN_INTERVAL: Duration = Duration::from_secs(30);
+
+    fn request(&mut self) {
+        self.requested = true;
+        self.quiet_since = None;
+    }
+
+    fn poll(&mut self, now: Instant, tray_idle: bool) -> ReclaimDecision {
+        if !tray_idle {
+            self.quiet_since = None;
+            return ReclaimDecision::Wait;
+        }
+        if !self.requested {
+            return ReclaimDecision::Wait;
+        }
+
+        let quiet_deadline = *self.quiet_since.get_or_insert(now) + Self::QUIET_FOR;
+        let deadline = self.last_trim.map_or(quiet_deadline, |last| {
+            quiet_deadline.max(last + Self::MIN_INTERVAL)
+        });
+        if now < deadline {
+            ReclaimDecision::WaitUntil(deadline)
+        } else {
+            self.requested = false;
+            self.quiet_since = None;
+            self.last_trim = Some(now);
+            ReclaimDecision::Trim
+        }
+    }
 }
 
 impl App {
@@ -82,6 +136,7 @@ impl App {
             }
             Err(err) => {
                 eprintln!("Overlay error: {err}");
+                self.idle_reclaim.request();
                 if self.instant && self.settings.is_none() {
                     event_loop.exit();
                 }
@@ -99,7 +154,10 @@ impl App {
         }
         match capture::capture_virtual_desktop() {
             Ok(cap) => self.handle_captured(event_loop, cap),
-            Err(err) => eprintln!("Capture failed: {err}"),
+            Err(err) => {
+                eprintln!("Capture failed: {err}");
+                self.idle_reclaim.request();
+            }
         }
     }
 
@@ -212,9 +270,10 @@ impl App {
             updates_id,
             quit_id,
         });
-        reclaim_memory();
+        self.idle_reclaim.request();
         if !self.startup_update_checked {
             self.startup_update_checked = true;
+            self.updates_running += 1;
             spawn_update_check(self.proxy.clone(), false, 800);
         }
     }
@@ -230,6 +289,7 @@ impl App {
         if is_manual && let Some(s) = &mut self.settings {
             s.set_status(true, "Checking GitHub for updates...");
         }
+        self.updates_running += 1;
         spawn_update_check(self.proxy.clone(), is_manual, 0);
     }
 
@@ -282,7 +342,7 @@ impl App {
         if self.instant && self.settings.is_none() {
             event_loop.exit();
         } else {
-            reclaim_memory();
+            self.idle_reclaim.request();
         }
     }
 }
@@ -349,6 +409,7 @@ impl ApplicationHandler<UserEvent> for App {
                         let fmt = export::resolved_format(&path, default_format);
                         let payload = overlay.build_save_payload(fmt);
                         let proxy = self.proxy.clone();
+                        self.exports_running += 1;
                         std::thread::spawn(move || {
                             lower_thread_priority();
                             let result = export::save_payload_to_path(payload, &path, default_format)
@@ -369,28 +430,35 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
             },
-            UserEvent::SaveFinished(res) => match res {
-                Ok(true) => self.close_overlay(event_loop),
-                Ok(false) => {
-                    if let Some(overlay) = &mut self.overlay {
-                        overlay.set_save_dialog_active(false);
+            UserEvent::SaveFinished(res) => {
+                self.exports_running -= 1;
+                self.idle_reclaim.request();
+                match res {
+                    Ok(true) => self.close_overlay(event_loop),
+                    Ok(false) => {
+                        if let Some(overlay) = &mut self.overlay {
+                            overlay.set_save_dialog_active(false);
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Save error: {err}");
+                        if let Some(overlay) = &mut self.overlay {
+                            overlay.set_save_dialog_active(false);
+                        }
                     }
                 }
-                Err(err) => {
-                    eprintln!("Save error: {err}");
-                    if let Some(overlay) = &mut self.overlay {
-                        overlay.set_save_dialog_active(false);
-                    }
-                }
-            },
+            }
             UserEvent::QuickExportDone => {
-                reclaim_memory();
+                self.exports_running -= 1;
+                self.idle_reclaim.request();
                 if self.instant && self.settings.is_none() {
                     event_loop.exit();
                 }
             }
             UserEvent::UpdateAvailable(info) => {
+                self.updates_running -= 1;
                 self.update_status = updater::UpdateStatus::Available(Box::new(info.clone()));
+                self.idle_reclaim.request();
                 if let Some(s) = &mut self.settings {
                     s.set_status(true, format!("Update available: {}", info.tag));
                 }
@@ -401,6 +469,7 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     let proxy = self.proxy.clone();
                     let download_url = info.download_url.clone();
+                    self.updates_running += 1;
                     std::thread::spawn(move || {
                         lower_thread_priority();
                         match updater::download_update(&download_url) {
@@ -415,7 +484,9 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::UpdateNotFound { is_manual } => {
+                self.updates_running -= 1;
                 self.update_status = updater::UpdateStatus::UpToDate;
+                self.idle_reclaim.request();
                 if is_manual {
                     if let Some(s) = &mut self.settings {
                         s.set_status(
@@ -427,7 +498,9 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::UpdateCheckFailed { is_manual, err } => {
+                self.updates_running -= 1;
                 self.update_status = updater::UpdateStatus::Failed(err.clone());
+                self.idle_reclaim.request();
                 if is_manual {
                     if let Some(s) = &mut self.settings {
                         s.set_status(false, "Update check failed");
@@ -436,6 +509,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::UpdateDownloaded(temp_path) => {
+                self.updates_running -= 1;
                 if let Some(tray) = self.tray.take() {
                     if let Some(hk) = self.active_hotkey.take() {
                         let _ = tray.hotkey_manager.unregister(hk);
@@ -461,7 +535,9 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::UpdateFailed(err) => {
+                self.updates_running -= 1;
                 self.update_status = updater::UpdateStatus::Failed(err.clone());
+                self.idle_reclaim.request();
                 if let Some(s) = &mut self.settings {
                     s.set_status(false, "Update failed");
                 }
@@ -471,6 +547,21 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if cfg!(target_os = "windows") {
+            let tray_idle = self.tray.is_some()
+                && self.overlay.is_none()
+                && self.settings.is_none()
+                && self.exports_running == 0
+                && self.updates_running == 0;
+            match self.idle_reclaim.poll(Instant::now(), tray_idle) {
+                ReclaimDecision::Wait => {}
+                ReclaimDecision::WaitUntil(deadline) => {
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+                    return;
+                }
+                ReclaimDecision::Trim => trim_working_set(),
+            }
+        }
         if let Some(overlay) = &mut self.overlay
             && let Some(deadline) = overlay.poll_redraw_deadline()
         {
@@ -556,7 +647,7 @@ impl ApplicationHandler<UserEvent> for App {
                     if self.instant && self.overlay.is_none() {
                         event_loop.exit();
                     } else {
-                        reclaim_memory();
+                        self.idle_reclaim.request();
                     }
                 }
             }
@@ -578,7 +669,7 @@ impl ApplicationHandler<UserEvent> for App {
             OverlayAction::OpenSettings => {
                 overlay.hide_immediately();
                 self.overlay = None;
-                reclaim_memory();
+                self.idle_reclaim.request();
                 self.open_settings(event_loop);
             }
             OverlayAction::CopyAndClose => {
@@ -586,16 +677,16 @@ impl ApplicationHandler<UserEvent> for App {
                 let owned = self.overlay.take().unwrap();
                 let payload = owned.into_export_parts();
                 let proxy = self.proxy.clone();
+                self.exports_running += 1;
                 std::thread::spawn(move || {
                     lower_thread_priority();
                     match payload {
                         ExportPayload::RawCapture { capture, sel } => {
                             if let Err(err) =
-                                export::copy_capture_region_to_clipboard(&capture, sel)
+                                export::copy_capture_region_to_clipboard(capture, sel)
                             {
                                 eprintln!("Clipboard copy failed: {err}");
                             }
-                            drop(capture);
                         }
                         ExportPayload::Composited(img) => {
                             if let Err(err) = export::copy_to_clipboard(&img) {
@@ -621,7 +712,6 @@ impl ApplicationHandler<UserEvent> for App {
             }
             OverlayAction::RequestSave => {
                 overlay.set_save_dialog_active(true);
-                reclaim_memory();
                 let proxy = self.proxy.clone();
                 let default_format = self.config.default_format;
                 std::thread::spawn(move || {
@@ -638,7 +728,7 @@ fn spawn_update_check(proxy: EventLoopProxy<UserEvent>, is_manual: bool, delay_m
     std::thread::spawn(move || {
         lower_thread_priority();
         if delay_ms > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            std::thread::sleep(Duration::from_millis(delay_ms));
         }
         match updater::check_for_updates() {
             Ok(Some(info)) => {
@@ -651,8 +741,6 @@ fn spawn_update_check(proxy: EventLoopProxy<UserEvent>, is_manual: bool, delay_m
                 let _ = proxy.send_event(UserEvent::UpdateCheckFailed { is_manual, err });
             }
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        reclaim_memory();
     });
 }
 
@@ -679,25 +767,19 @@ fn lower_thread_priority() {
 fn lower_thread_priority() {}
 
 #[cfg(target_os = "windows")]
-fn reclaim_memory() {
+fn trim_working_set() {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentProcess() -> isize;
-        fn GetProcessHeap() -> isize;
-        fn HeapCompact(h_heap: isize, dw_flags: u32) -> usize;
         fn SetProcessWorkingSetSize(h_process: isize, min: usize, max: usize) -> i32;
     }
     unsafe {
-        let heap = GetProcessHeap();
-        if heap != 0 {
-            HeapCompact(heap, 0);
-        }
         SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
 }
 
 #[cfg(not(target_os = "windows"))]
-fn reclaim_memory() {}
+fn trim_working_set() {}
 
 #[cfg(target_os = "windows")]
 fn ensure_per_monitor_dpi_aware() {
@@ -763,9 +845,49 @@ fn main() {
         hotkey_error: None,
         update_status: updater::UpdateStatus::Idle,
         startup_update_checked: false,
+        updates_running: 0,
+        exports_running: 0,
+        idle_reclaim: IdleReclaim::default(),
     };
 
     if let Err(err) = event_loop.run_app(&mut app) {
         eprintln!("Event loop error: {err}");
+    }
+}
+
+#[cfg(test)]
+mod idle_reclaim_tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_waits_for_a_quiet_tray_and_does_not_repeat() {
+        let t = Instant::now();
+        let mut idle = IdleReclaim::default();
+        let at = |secs| t + Duration::from_secs(secs);
+
+        assert_eq!(idle.poll(t, true), ReclaimDecision::Wait);
+        idle.request();
+        assert_eq!(idle.poll(at(1), false), ReclaimDecision::Wait);
+        assert_eq!(idle.poll(at(2), true), ReclaimDecision::WaitUntil(at(7)));
+        // Opening the selection/settings or starting an export interrupts quiet.
+        assert_eq!(idle.poll(at(5), false), ReclaimDecision::Wait);
+        assert_eq!(idle.poll(at(6), true), ReclaimDecision::WaitUntil(at(11)));
+        assert_eq!(idle.poll(at(11), true), ReclaimDecision::Trim);
+        assert_eq!(idle.poll(at(60), true), ReclaimDecision::Wait);
+    }
+
+    #[test]
+    fn subsequent_cleanup_respects_interval() {
+        let t = Instant::now();
+        let mut idle = IdleReclaim::default();
+        let at = |secs| t + Duration::from_secs(secs);
+        idle.request();
+        assert_eq!(idle.poll(t, true), ReclaimDecision::WaitUntil(at(5)));
+        assert_eq!(idle.poll(at(5), true), ReclaimDecision::Trim);
+        idle.request();
+        assert_eq!(idle.poll(at(6), true), ReclaimDecision::WaitUntil(at(35)));
+        idle.request();
+        assert_eq!(idle.poll(at(32), true), ReclaimDecision::WaitUntil(at(37)));
+        assert_eq!(idle.poll(at(37), true), ReclaimDecision::Trim);
     }
 }
